@@ -35,6 +35,7 @@ function backend() {
   run(fs.readFileSync(path.join(__dirname,"..","project-connector.gs"),"utf8"));
   run(fs.readFileSync(path.join(__dirname,"..","admin-auth.gs"),"utf8"));
   run(fs.readFileSync(path.join(__dirname,"..","settings-guard.gs"),"utf8"));
+  run(fs.readFileSync(path.join(__dirname,"..","record-write-guard.gs"),"utf8"));
   run("setupConnector()");
   run('setupAdministrator({password:"0123",confirm:"0123"})');
   const token = run('loginAdministrator("0123").token');
@@ -42,10 +43,46 @@ function backend() {
   const create = (overrides={}) => {context.input={...input,...overrides}; return run("createManagedProject(input)")};
   const auth = {project:input.name,accessKey:crypto.createHash("sha256").update(input.password).digest("hex")};
   const get = (params={}) => {context.params={action:"load",...auth,...params};return JSON.parse(run("doGet({parameter:params}).text"))};
-  const post = data => {context.body=JSON.stringify({...auth,...data});return JSON.parse(run("doPost({postData:{contents:body}}).text"))};
+  const post = data => {
+    const type = {workEntries:"workEntries",materialOrders:"materialOrders",deleteWorkEntries:"workEntries",deleteMaterialOrders:"materialOrders"}[data.type];
+    if (type && !Object.hasOwn(data, "expectedRecordVersions")) {
+      const backup = get({project:data.project ?? auth.project,accessKey:data.accessKey ?? auth.accessKey});
+      const versions = new Map((backup[type] || []).map(row => [row.id,row._recordVersion]));
+      data = {...data,expectedRecordVersions:data.records.map(row => [row.id,versions.get(row.id) ?? null])};
+    }
+    context.body=JSON.stringify({...auth,...data});return JSON.parse(run("doPost({postData:{contents:body}}).text"));
+  };
   const change = (overrides={}) => {context.changeInput={adminToken:token,name:input.name,password:"01234567",expectedRevision:0,...overrides};return run("changeManagedProjectPassword(changeInput)")};
   return {run,create,get,post,change,properties,token,advance:ms=>now+=ms,creates:()=>creates,setActive:v=>active=v,failCreate:v=>failCreate=v,failSetup:v=>failSetup=v,onLock:fn=>onLock=fn};
 }
+
+test("a stale writer or deletion arriving behind another writer cannot change any row in its batch", () => {
+  const b = backend();
+  b.create();
+  const original = {id:"shared",detailProcess:"first",memo:"original",cost:120000};
+  assert.equal(b.post({type:"workEntries",records:[original]}).ok, true);
+  const clientA = b.get();
+  const clientB = b.get();
+  assert.equal(clientA.recordWriteProtection, true);
+  const baseline = clientB.workEntries[0]._recordVersion;
+  assert.match(baseline, /^[a-f0-9]{64}$/);
+  assert.equal(clientA.workEntries[0]._recordVersion, baseline);
+  b.onLock(() => assert.equal(b.post({
+    type:"workEntries",records:[{...original,detailProcess:"A edit"}],expectedRecordVersions:[["shared",baseline]]
+  }).ok, true));
+  const stale = b.post({
+    type:"workEntries",records:[{...original,memo:"B edit"},{id:"new",cost:500}],expectedRecordVersions:[["shared",baseline],["new",null]]
+  });
+  assert.equal(stale.ok, false);
+  assert.match(stale.message, /같은 기록/);
+  assert.deepEqual(b.get().workEntries.map(row => [row.id,row.detailProcess,row.memo]), [["shared","A edit","original"]]);
+  assert.equal(b.post({type:"deleteWorkEntries",records:[{id:"shared"}],expectedRecordVersions:[["shared",baseline]]}).ok, false);
+  assert.equal(b.post({type:"workEntries",records:[{...original,memo:"stale client"}],expectedRecordVersions:undefined}).ok, false);
+  const latest = b.get().workEntries[0];
+  assert.equal(b.post({type:"deleteWorkEntries",records:[{id:"shared"}],expectedRecordVersions:[["shared",latest._recordVersion]]}).ok, true);
+  assert.equal(b.post({type:"deleteWorkEntries",records:[{id:"shared"}],expectedRecordVersions:[["shared",latest._recordVersion]]}).ok, true);
+  assert.equal(b.post({type:"workEntries",records:[original],expectedRecordVersions:[["shared",latest._recordVersion]]}).ok, false);
+});
 
 test("new project provisions one sheet, idempotent retries never reset password",()=>{
   const b=backend();const first=b.create();assert.equal(b.creates(),1);assert.equal(b.create().spreadsheetUrl,first.spreadsheetUrl);
@@ -244,4 +281,21 @@ test("invalid IDs, duplicate IDs and invalid numbers do not replace previous rec
 });
 test("JSONP callback cannot inject code",()=>{
   const b=backend();b.create();const value=b.run('json_({ok:true},"alert(1);//").text');assert.equal(value,'{"ok":true}');
+});
+
+test("contract metadata keeps a blank original cost distinct from zero through sheet storage", () => {
+  const b = backend();
+  b.create();
+  const contract = {contractFlag: true, contractTotal: 200000, contractGroupId: "group", contractOriginalCostType: "인건비", cost: 100000};
+  assert.equal(b.post({type: "workEntries", records: [
+    {...contract, id: "blank", contractOriginalCost: ""},
+    {...contract, id: "zero", contractOriginalCost: 0}
+  ]}).ok, true);
+  const rows = b.get().workEntries;
+  assert.deepEqual(rows.map(row => row.contractOriginalCost), ["", 0]);
+  assert.ok(rows.every(row => row.contractFlag && row.contractGroupId === "group" && row.contractOriginalCostType === "인건비"));
+
+  const restored = rows.map(row => ({...row, cost: row.contractOriginalCost, contractFlag: false, contractTotal: "", contractGroupId: "", contractOriginalCost: "", contractOriginalCostType: ""}));
+  assert.equal(b.post({type: "workEntries", records: restored}).ok, true);
+  assert.deepEqual(b.get().workEntries.map(row => row.cost), ["", 0]);
 });

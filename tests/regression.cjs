@@ -163,6 +163,44 @@ test("sync never posts a conflicting edit", async () => {
   assert.equal(run('state.entries[0].status'), "conflict");
   assert.equal(posts, 0);
 });
+
+test("a guarded write passes the expected version and preserves both values when another client wins", async () => {
+  const { run, context, plain } = app();
+  const posts = [];
+  context.fetch = async (_, request) => { posts.push(JSON.parse(request.body)); run("remote = newer;"); };
+  run(`state.projects[0].syncEndpoint="https://example.invalid"; projectAccessKeys.set("P","test");
+    var original = {id:"a",project:"P",memo:"original",cost:100,status:"synced",_recordVersion:"a".repeat(64)};
+    var newer = {...original, memo:"other editor", _recordVersion:"b".repeat(64)};
+    var remote = original;
+    loadSheetBackupJsonp=async()=>({ok:true,scriptVersion:REQUIRED_SCRIPT_VERSION,recordWriteProtection:true,workEntries:[remote]});
+    wait=async()=>{};
+    state.entries=[original]; saveState();
+    state.entries=[{...original,cost:200,status:"sending"}]; saveState(); state=loadState();
+  `);
+  assert.equal(await run('syncPayload("workEntries", state.entries)'), false);
+  assert.deepEqual(posts[0].expectedRecordVersions, [["a", "a".repeat(64)]]);
+  assert.equal(posts[0].records[0]._recordVersion, undefined);
+  const row = plain("loadState().entries[0]");
+  assert.equal(row.status, "conflict");
+  assert.equal(row.cost, 200);
+  assert.equal(row._remoteConflict.memo, "other editor");
+  assert.equal(row._remoteConflict.cost, 100);
+});
+
+test("legacy endpoints still accept and verify a new record without the new guard", async () => {
+  const { run, context } = app();
+  let sent;
+  context.fetch = async (_, request) => { sent = JSON.parse(request.body); run("remote = state.entries;"); };
+  run(`state.projects[0].syncEndpoint="https://example.invalid"; projectAccessKeys.set("P","test");
+    state.entries=[{id:"a",project:"P",memo:"new",cost:100,status:"sending"}];
+    var remote = [];
+    loadSheetBackupJsonp=async()=>({ok:true,scriptVersion:REQUIRED_SCRIPT_VERSION,workEntries:remote});
+    wait=async()=>{};
+  `);
+  assert.equal(await run('syncPayload("workEntries", state.entries)'), true);
+  assert.equal(Object.hasOwn(sent, "expectedRecordVersions"), false);
+});
+
 test("settings writes are acknowledged by readback, not opaque HTTP response", async () => {
   const { run, context } = app();
   context.fetch = async () => ({ type: "opaque" });
@@ -207,4 +245,134 @@ test("storage failure aborts save rather than reporting success", () => {
   const { run, context } = app();
   context.localStorage.setItem=()=>{throw new Error("quota");};
   assert.throws(()=>run("saveState()"),/quota/);
+});
+
+test("cancelling a contract restores blank and zero costs after redistribution and reload", async () => {
+  const { run, plain } = app();
+  run(`
+    renderAll = () => {};
+    elements.contractTotalAmount = {value: "300000"};
+    state.entries = normalizeEntries([
+      {id:"blank", project:"P", date:"2026-11-01", labor:"A", cost:"", costType:"인건비"},
+      {id:"zero", project:"P", date:"2026-11-02", labor:"B", cost:0, costType:"인건비"}
+    ]);
+    selectedContractEntryIds = new Set(["blank", "zero"]);
+  `);
+  await run("applyContractDistribution()");
+  assert.deepEqual(plain("state.entries.map(entry => entry.cost)"), [150000, 150000]);
+  run('elements.contractTotalAmount.value = "400000";');
+  await run("applyContractDistribution()");
+  run("state = loadState();");
+  assert.deepEqual(plain("state.entries.map(entry => entry.cost)"), [200000, 200000]);
+  await run("cancelContractDistribution()");
+  assert.deepEqual(plain("state.entries.map(entry => entry.cost)"), ["", 0]);
+  assert.equal(run("calculateTotals(projectEntries(), [], []).totalCost"), 0);
+});
+
+test("cancelling a legacy contract with no preserved original keeps its recorded cost", async () => {
+  const { run } = app();
+  run(`
+    renderAll = () => {};
+    state.entries = normalizeEntries([{id:"legacy", project:"P", cost:50000, contractFlag:true}]);
+    selectedContractEntryIds.add("legacy");
+  `);
+  await run("cancelContractDistribution()");
+  assert.equal(run("state.entries[0].cost"), 50000);
+  assert.equal(run("state.entries[0].contractFlag"), false);
+});
+
+test("payment chart calculates shares once across paid and credit amounts", () => {
+  const { run, plain, context } = app();
+  context.document.createElement = () => ({children: [], append(item) { this.children.push(item); }});
+  run(`
+    elements.summaryChartTitle = {};
+    elements.summaryChartMode = {};
+    elements.summaryChart = document.createElement("div");
+    state.summaryTab = "payment";
+    const paidWork = [{cost:100000, costType:"인건비", paymentStatus:"결제완료"}];
+  `);
+  const percentages = () => plain(`elements.summaryChart.children[0].children.map(row => row.innerHTML.match(/<span>([0-9]+%)/)[1])`);
+  run("renderSummaryChart(paidWork, [], calculateTotals(paidWork, []));");
+  assert.deepEqual(percentages(), ["100%", "100%"]);
+
+  run(`
+    elements.summaryChart = document.createElement("div");
+    const materialCredit = [{orderAmount:50000, creditAmount:50000}];
+    renderSummaryChart(paidWork, materialCredit, calculateTotals(paidWork, materialCredit));
+  `);
+  assert.deepEqual(percentages(), ["67%", "33%", "67%", "33%"]);
+});
+
+test("failed deletions survive reload, retry only their project, and wait for remote confirmation", async () => {
+  const {run, plain, context} = app();
+  const work = {id:"same", project:"P", status:"synced", detailProcess:"demo", _recordVersion:"a".repeat(64)};
+  const material = {id:"m", project:"P", status:"synced", product:"steel", _recordVersion:"b".repeat(64)};
+  Object.assign(context, {work, material});
+  run(`
+    state.projects[0].syncEndpoint="mock";
+    projectAccessKeys.set("P","test");
+    state.entries=[work,{...work, project:"Q"}];
+    state.materialOrders=[material];
+    renderAll=renderSyncState=renderLogs=renderMaterialTable=renderSummary=()=>{};
+    const backup={scriptVersion:REQUIRED_SCRIPT_VERSION, recordWriteProtection:true, workEntries:[work], materialOrders:[material]};
+    let network=false; const sent=[];
+    loadSheetBackupJsonp=async()=>{if(!network) throw Error("offline"); return backup;};
+    syncPayload=async(type, rows, extra)=>{
+      sent.push([type, rows.map(row=>row.id),extra.expectedRecordVersions]);
+      return false;
+    };
+    syncSharedBackup=async()=>{delete state.pendingShared.P; return true;};
+  `);
+  await run('deleteEntry("same")');
+  await run('deleteMaterialOrder("m")');
+  assert.equal(run('pendingRecords().length'),2);
+  assert.deepEqual(plain('state.entries.map(row=>row.project)'),["Q"]);
+  run('state=loadState();network=true');
+  assert.equal(await run('retryPendingRecords()'),false);
+  assert.deepEqual(plain('sent'),[
+    ["deleteWorkEntries",["same"],[["same","a".repeat(64)]]],
+    ["deleteMaterialOrders",["m"],[["m","b".repeat(64)]]]
+  ]);
+  run('backup.workEntries=[];backup.materialOrders=undefined');
+  assert.equal(await run('retryPendingRecords()'),false);
+  assert.deepEqual(plain('state.pendingDeletes.map(request=>request.id)'),["m"]);
+  run('backup.materialOrders=[]');
+  assert.equal(await run('retryPendingRecords()'),true);
+  assert.equal(run('pendingRecords().length'),0);
+});
+
+test("changed and legacy unconfirmed deleted rows require review before another delete", async () => {
+  const {run, plain} = app();
+  run(`
+    const old = {id:"old", project:"P", product:"steel"};
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({deletedRecords:{work:[],material:[{project:"P",id:"old",key:materialContentKey(old),deletedAt:new Date().toISOString()}]}}));
+    state=loadState();
+    const backup={scriptVersion:REQUIRED_SCRIPT_VERSION,recordWriteProtection:true,workEntries:[{id:"w",_recordVersion:"2".repeat(64)}],materialOrders:[old]};
+    migrateUnconfirmedDeletes(backup,"P");
+    migrateUnconfirmedDeletes(backup,"P");
+    state.pendingDeletes.push({id:"w",project:"P",type:"work",version:"1".repeat(64),status:"failed"});
+    loadSheetBackupJsonp=async()=>backup;
+    syncPayload=async()=>{throw Error("must not send");};
+  `);
+  await run('retryPendingDeletes()');
+  assert.deepEqual(plain('state.pendingDeletes.map(request=>[request.id,request.status])'),[["old","conflict"],["w","conflict"]]);
+  assert.deepEqual(plain('state.legacyDeleteProjects'),[]);
+});
+
+test("legacy endpoints retry verified deletes and never resend a changed row", async () => {
+  const {run, plain} = app();
+  run(`
+    const stale = {id:"m",product:"New delivery"};
+    const live = {id:"w",detailProcess:"old"};
+    state.pendingDeletes=[
+      {id:"m",project:"P",type:"material",status:"failed",key:materialContentKey({id:"m",product:"Old delivery"})},
+      {id:"w",project:"P",type:"work",status:"failed",key:workSyncKey(live)}
+    ];
+    loadSheetBackupJsonp=async()=>({scriptVersion:REQUIRED_SCRIPT_VERSION, materialOrders:[stale],workEntries:[live]});
+    const posts=[];
+    syncPayload=async(...args)=>{posts.push(args);return true;};
+  `);
+  await run("retryPendingDeletes()");
+  assert.deepEqual(plain("posts"),[["deleteWorkEntries",[{id:"w"}],{}]]);
+  assert.deepEqual(plain("state.pendingDeletes.map(item=>[item.id,item.status])"),[["m","conflict"]]);
 });

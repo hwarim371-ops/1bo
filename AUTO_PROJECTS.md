@@ -59,7 +59,7 @@
 
 ## 관리자 최초 배포 또는 복구
 
-1. **새 독립 Apps Script**에 `project-connector.gs`, `password-throttle.gs`, `admin-auth.gs`, `settings-guard.gs`를 넣습니다. 기존 현장 스크립트에 덮어쓰지 마세요.
+1. **새 독립 Apps Script**에 `project-connector.gs`, `password-throttle.gs`, `admin-auth.gs`, `settings-guard.gs`, `record-write-guard.gs`를 넣습니다. 기존 현장 스크립트에 덮어쓰지 마세요.
 2. 소유자가 `setupConnector`를 실행하고 구글 권한을 승인합니다.
 3. 웹앱을 실행 사용자 `나`, 액세스 `모든 사용자`로 배포합니다. 소유자가 `?action=adminSetup`에서 관리자 비밀번호를 최초 등록합니다. 프로젝트 생성은 서버 안에서 관리자 세션으로 다시 검증합니다.
 4. `app-config.js`의 `projectDirectoryEndpoint`에 배포 `/exec` 주소를 넣습니다.
@@ -70,6 +70,8 @@
 기존 보안 현장 서버의 관리자 기능은 `legacy-password-admin.gs`, `password-throttle.gs`, `admin-bridge.gs`, `settings-guard.gs`를 사용합니다. `scripts/prepare-legacy-password.cjs`는 백업된 secure-sync 소스에 관리 화면 경로, 초기 설정 함수의 소유자 검사, 잠금 후 인증 재확인, 서버 관리 설정 보호를 추가합니다. 프로젝트별 실제 소스 백업을 입력으로 사용하고, 검증 후 기존 배포 버전만 갱신합니다. 소유자가 `checkAdministratorConnection`을 실행해 추가 연결 권한을 승인하고 연결 결과를 확인합니다. `setupProjectPassword`는 실행하지 않습니다. 실제 비밀번호가 포함된 기존 소스는 GitHub에 올리지 않습니다.
 
 업무일지의 `administrator-access.js`는 관리자 확인을 지정된 서버에 POST로 전송하고, 요청 식별자·발신 도메인·자식 프레임을 확인한 응답만 받습니다. 비밀번호나 토큰을 URL에 넣지 않습니다. 배포 시 서버들을 먼저 갱신하고, 이후 프런트 파일을 올립니다. 새 클라이언트는 `settingsProtection: true`가 없는 과거 서버에는 관리자 설정을 보내지 않습니다. 별도로 연결한 서버는 이 검증과 관리자 연동을 갖춘 후 사용해야 합니다.
+
+업무·자재의 동시 편집 보호를 적용하려면 자동 연결 서버에 `record-write-guard.gs`를 추가하고, 기존 현장마다 소스 백업을 최신 `scripts/prepare-legacy-password.cjs`로 변환해 해당 배포 버전을 갱신합니다. 변환기는 관리자 패치가 들어간 이전 버전의 통합 소스도 받습니다. 최신 프런트는 `recordWriteProtection: true`를 보내는 서버에 기록별 버전을 전송합니다. 서버가 쓰기 잠금 안에서 버전을 다시 확인하므로, 처음 확인한 뒤 다른 사용자가 수정한 기록을 덮어쓰지 않습니다. 갱신 전 서버는 브라우저가 쓰기 전후 값을 확인하는 기존 방식으로 작동합니다. 갱신된 서버에 접속하는 사용자는 화면을 새로고침해 최신 프런트를 불러옵니다.
 
 ## 오류 및 재시도
 

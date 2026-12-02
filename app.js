@@ -46,6 +46,7 @@ const seedState = {
   summaryFocus: {},
   extraSummaryItems: [],
   deletedRecords: { work: [], material: [] },
+  pendingDeletes: [],
   editingEntryId: "",
   editingMaterialId: "",
   draft: [],
@@ -79,6 +80,7 @@ let retryingPending = false;
 let sharedBackupTask = null;
 let settingsBackupTask = null;
 const projectAccessKeys = new Map();
+const materialDrafts = new Map();
 let connectionCheckSequence = 0;
 
 document.addEventListener("DOMContentLoaded", async () => {
@@ -320,8 +322,6 @@ function bindEvents() {
       return;
     }
     activateProject(elements.projectSelect.value);
-    state.editingEntryId = "";
-    state.editingMaterialId = "";
     saveState();
     renderAll();
     await showProjectAccessGate(state.activeProject);
@@ -336,7 +336,7 @@ function bindEvents() {
 
   elements.entryForm.addEventListener("keydown", (event) => {
     if (event.key !== "Enter" || event.isComposing) return;
-    if (event.target instanceof HTMLTextAreaElement) return;
+    if (event.target.matches("textarea, button, select")) return;
     event.preventDefault();
   });
 
@@ -1112,7 +1112,15 @@ function updateRecordsSyncStatus(field, saved, status, key) {
 }
 
 function pendingRecords() {
-  return [...projectEntries(), ...projectMaterialOrders()].filter((row) => ["local", "sending", "failed", "conflict"].includes(row.status));
+  const edited = [...projectEntries(), ...projectMaterialOrders()].filter((row) => ["local", "sending", "failed", "conflict"].includes(row.status));
+  return [...edited, ...state.pendingDeletes.filter((item) => item.project === getActiveProjectName())];
+}
+
+function matchesRecordBase(server, row, key) {
+  if (!server) return !row._syncBase && !row._syncBaseVersion;
+  return row._syncBaseVersion && server._recordVersion
+    ? row._syncBaseVersion === server._recordVersion
+    : key(server) === row._syncBase;
 }
 
 function mergeProjectRecords(localRows, remoteRows, projectName, type) {
@@ -1122,9 +1130,7 @@ function mergeProjectRecords(localRows, remoteRows, projectName, type) {
   localRows.filter((row) => row.project === projectName && ["local", "sending", "failed", "conflict"].includes(row.status)).forEach((local) => {
     const server = remote.get(local.id);
     if (server && key(server) === key(local) && !isDeletedRecord(type, server, projectName)) return;
-    const conflict = isDeletedRecord(type, local, projectName)
-      || (server && (!local._syncBase || key(server) !== local._syncBase))
-      || (!server && Boolean(local._syncBase));
+    const conflict = isDeletedRecord(type, local, projectName) || !matchesRecordBase(server, local, key);
     merged.set(local.id, {
       ...local,
       status: conflict ? "conflict" : "failed",
@@ -1145,6 +1151,7 @@ async function retryPendingRecords() {
       const sent = await syncPayload(type, rows);
       updateRecordsSyncStatus(field, rows, sent ? "sent" : "failed", key);
     }
+    await retryPendingDeletes();
     if (state.pendingShared[getActiveProjectName()]) await syncSharedBackup();
     renderLogs();
     renderMaterialTable();
@@ -1153,6 +1160,100 @@ async function retryPendingRecords() {
   } finally {
     retryingPending = false;
     renderSyncState();
+  }
+}
+
+async function retryPendingDeletes() {
+  const project = getActiveProjectName();
+  const pending = state.pendingDeletes.filter((item) => item.project === project && item.status !== "conflict");
+  if (!pending.length) return;
+  let backup;
+  try {
+    backup = await loadSheetBackupJsonp();
+  } catch {
+    return;
+  }
+  if (backup.scriptVersion !== REQUIRED_SCRIPT_VERSION) return;
+
+  for (const [type, field, action, key] of [
+    ["work", "workEntries", "deleteWorkEntries", workSyncKey],
+    ["material", "materialOrders", "deleteMaterialOrders", materialContentKey]
+  ]) {
+    if (!Array.isArray(backup[field])) continue;
+    const remote = new Map(backup[field].map((row) => [row.id, row]));
+    const send = [];
+    const confirmed = [];
+    for (const item of pending.filter((item) => item.type === type)) {
+      const row = remote.get(item.id);
+      if (!row) {
+        confirmed.push(item);
+        continue;
+      }
+      if (backup.recordWriteProtection && !row._recordVersion) continue;
+      const matches = backup.recordWriteProtection && item.version
+        ? item.version === row._recordVersion : item.key === key(row);
+      if (!matches) {
+        item.status = "conflict";
+        item.remote = row;
+        continue;
+      }
+      send.push({item, version: row._recordVersion});
+    }
+    if (send.length) {
+      const records = send.map(({item}) => ({id: item.id}));
+      const guards = backup.recordWriteProtection
+        ? {expectedRecordVersions: send.map(({item, version}) => [item.id, version])} : {};
+      if (await syncPayload(action, records, guards)) confirmed.push(...send.map(({item}) => item));
+    }
+    if (confirmed.length) {
+      const done = new Set(confirmed);
+      state.pendingDeletes = state.pendingDeletes.filter((item) => !done.has(item));
+      state.pendingShared[project] = buildSharedStatePayload();
+      state.lastSync = new Date().toISOString();
+    }
+  }
+  saveState();
+}
+
+function renderPendingDeleteConflicts(container) {
+  const project = getActiveProjectName();
+  for (const item of state.pendingDeletes.filter((item) => item.project === project && item.status === "conflict")) {
+    const row = item.remote || {};
+    const kind = item.type === "work" ? "업무" : "자재";
+    const panel = document.createElement("div");
+    const label = document.createElement("p");
+    label.textContent = kind + " 삭제 확인 · " + [row.date, row.detailProcess || row.product || item.id].filter(Boolean).join(" · ");
+    const keep = document.createElement("button");
+    keep.type = "button";
+    keep.className = "secondary-btn";
+    keep.textContent = "시트 기록 유지";
+    keep.addEventListener("click", () => {
+      if (retryingPending || syncInFlight || !state.pendingDeletes.includes(item)) return;
+      state.pendingDeletes = state.pendingDeletes.filter((request) => request !== item);
+      state.deletedRecords[item.type] = state.deletedRecords[item.type].filter((marker) => marker.project !== project || marker.id !== item.id);
+      const field = item.type === "work" ? "entries" : "materialOrders";
+      const normalize = item.type === "work" ? normalizeEntries : normalizeMaterialOrders;
+      state[field] = state[field].filter((record) => record.project !== project || record.id !== item.id);
+      state[field].push(...normalize([{...row, project, status: "synced"}]));
+      queueSharedBackup();
+      renderAll();
+    });
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "secondary-btn";
+    remove.textContent = "시트 기록도 삭제";
+    remove.addEventListener("click", async () => {
+      if (retryingPending || syncInFlight || !state.pendingDeletes.includes(item)) return;
+      if (!window.confirm(kind + " 기록을 구글시트에서도 삭제할까요?")) return;
+      item.version = row._recordVersion || null;
+      item.key = (item.type === "work" ? workSyncKey : materialContentKey)(row);
+      item.status = "failed";
+      delete item.remote;
+      saveState();
+      await retryPendingRecords();
+    });
+    panel.append(label, keep, remove);
+    container.append(panel);
   }
 }
 
@@ -1214,6 +1315,7 @@ async function resolveSyncConflict(type, id, useLocal) {
       if (remote) state[field].push({ ...remote, project: getActiveProjectName(), status: "synced" });
     } else {
       row._syncBase = remote ? key(remote) : undefined;
+      row._syncBaseVersion = remote?._recordVersion;
       row.status = "failed";
       delete row._remoteConflict;
     }
@@ -1648,6 +1750,7 @@ async function applyContractDistribution() {
     let dayDistributed = 0;
     rows.forEach((entry, rowIndex) => {
       const share = rowIndex === rows.length - 1 ? dayTotal - dayDistributed : baseShare;
+      const hasOriginal = hasStoredContractOriginal(entry);
       dayDistributed += share;
       updatedEntries.push({
         ...entry,
@@ -1657,8 +1760,8 @@ async function applyContractDistribution() {
         contractFlag: true,
         contractTotal: total,
         contractGroupId,
-        contractOriginalCost: hasStoredContractOriginal(entry) ? entry.contractOriginalCost : entry.cost,
-        contractOriginalCostType: hasStoredContractOriginal(entry) ? entry.contractOriginalCostType : entry.costType || "인건비",
+        contractOriginalCost: (hasOriginal ? entry.contractOriginalCost : entry.cost) ?? "",
+        contractOriginalCostType: hasOriginal ? entry.contractOriginalCostType : entry.costType || "인건비",
         updatedAt: new Date().toISOString(),
         status: getSyncEndpoint() ? "sending" : "local"
       });
@@ -1699,7 +1802,7 @@ async function cancelContractDistribution() {
 
   const updatedEntries = targets.map((entry) => ({
     ...entry,
-    cost: hasStoredContractOriginal(entry) ? entry.contractOriginalCost : entry.cost,
+    cost: hasStoredContractOriginal(entry) ? entry.contractOriginalCost ?? "" : entry.cost,
     costType: hasStoredContractOriginal(entry) ? entry.contractOriginalCostType || "인건비" : entry.costType || "인건비",
     contractFlag: false,
     contractTotal: "",
@@ -1726,7 +1829,9 @@ async function cancelContractDistribution() {
 }
 
 function hasStoredContractOriginal(entry) {
-  return entry.contractOriginalCost !== "" && entry.contractOriginalCost !== null && entry.contractOriginalCost !== undefined;
+  // Distributions save a group and original cost type even when the original amount is blank.
+  return (entry.contractOriginalCost ?? "") !== ""
+    || Boolean(entry.contractFlag && entry.contractGroupId && entry.contractOriginalCostType);
 }
 
 function contractSelectedEntries() {
@@ -1831,26 +1936,25 @@ function renderEntrySheetEditRow(entry) {
   `;
 }
 
-async function deleteEntry(id) {
-  const target = state.entries.find((entry) => entry.id === id);
-  const confirmed = window.confirm("이 업무현황 항목을 앱에서 삭제할까요?");
-  if (!confirmed) return;
-  state.entries = state.entries.filter((entry) => entry.id !== id);
-  markDeletedRecord("work", target);
+function deleteEntry(id) {
+  return deleteProjectRecord("work", id);
+}
+
+async function deleteProjectRecord(type, id) {
+  const project = getActiveProjectName();
+  const field = type === "work" ? "entries" : "materialOrders";
+  const target = state[field].find((row) => (row.project || "제천2덕동골") === project && row.id === id);
+  const label = type === "work" ? "업무현황" : "자재현황";
+  if (!target || !window.confirm("이 " + label + " 항목을 앱에서 삭제할까요?")) return;
+  state[field] = state[field].filter((row) => row !== target);
+  markDeletedRecord(type, target);
+  if (getSyncEndpoint()) {
+    const key = type === "work" ? workSyncKey : materialContentKey;
+    state.pendingDeletes.push({project, type, id, status: "failed", version: target._recordVersion || null, key: target._syncBase || key(target)});
+  }
   saveState();
   renderAll();
-  if (target && getSyncEndpoint()) {
-    await syncPayload("deleteWorkEntries", [target]);
-    const verified = await verifyDeletedRecord("work", target);
-    if (verified) {
-      await syncSharedBackup();
-      state.lastSync = new Date().toISOString();
-      saveState();
-      renderSyncState();
-    } else {
-      window.alert("앱에서는 삭제했지만 구글시트에는 아직 남아 있습니다. app-config.js의 URL이 새 Apps Script 배포 URL인지 확인하고, 앱을 Ctrl+F5로 새로고침해주세요.");
-    }
-  }
+  if (getSyncEndpoint()) await retryPendingRecords();
 }
 
 function beginEntryEdit(id) {
@@ -2379,26 +2483,8 @@ async function applyMaterialBulkEdit() {
   await syncMaterialRowsWithOverlay(changedOrders, "자재현황 일괄수정 내용을 동기화하는 중입니다");
 }
 
-async function deleteMaterialOrder(id) {
-  const target = state.materialOrders.find((order) => order.id === id);
-  const confirmed = window.confirm("이 자재현황 항목을 앱에서 삭제할까요?");
-  if (!confirmed) return;
-  state.materialOrders = state.materialOrders.filter((order) => order.id !== id);
-  markDeletedRecord("material", target);
-  saveState();
-  renderAll();
-  if (target && getSyncEndpoint()) {
-    await syncPayload("deleteMaterialOrders", [target]);
-    const verified = await verifyDeletedRecord("material", target);
-    if (verified) {
-      await syncSharedBackup();
-      state.lastSync = new Date().toISOString();
-      saveState();
-      renderSyncState();
-    } else {
-      window.alert("앱에서는 삭제했지만 구글시트에는 아직 남아 있습니다. app-config.js의 URL이 새 Apps Script 배포 URL인지 확인하고, 앱을 Ctrl+F5로 새로고침해주세요.");
-    }
-  }
+function deleteMaterialOrder(id) {
+  return deleteProjectRecord("material", id);
 }
 
 function renderEditState() {
@@ -2832,7 +2918,8 @@ function renderSummaryChart(workRows, materialRows, totals) {
       title: "결제·외상",
       mode: "결제/외상 구분",
       type: "bar",
-      rows: buildPaymentRows(workRows, materialRows, totals)
+      rows: buildPaymentRows(workRows, materialRows, totals),
+      percentageTotal: totals.paidAmount + totals.credit
     }
   };
 
@@ -2851,7 +2938,7 @@ function renderSummaryChart(workRows, materialRows, totals) {
     return;
   }
 
-  renderBarChart(elements.summaryChart, config.rows);
+  renderBarChart(elements.summaryChart, config.rows, config.percentageTotal);
 }
 
 function renderDrillButtons(container, values, selected, onSelect) {
@@ -3025,10 +3112,10 @@ function chartColors() {
   return ["#8b4513", "#0f766e", "#d97706", "#2563eb", "#be123c", "#4d7c0f", "#7c3aed", "#9333ea", "#0891b2", "#c2410c"];
 }
 
-function renderBarChart(container, rows) {
+function renderBarChart(container, rows, percentageTotal) {
   const meaningful = rows.filter((row) => amountOf(row.value) > 0);
   const max = Math.max(...meaningful.map((row) => amountOf(row.value)), 1);
-  const total = sum(meaningful.map((row) => amountOf(row.value)));
+  const total = percentageTotal ?? sum(meaningful.map((row) => amountOf(row.value)));
 
   if (meaningful.length === 0) {
     container.append(emptyState());
@@ -3211,12 +3298,33 @@ function projectPasswordUrl(project) {
 
 function activateProject(name) {
   if (state.activeProject === name) return;
+  const previous = state.activeProject;
   state.projectConfigs ||= {};
   Object.defineProperty(state.projectConfigs, state.activeProject, { value: clone(state.config), writable: true, enumerable: true, configurable: true });
   const cached = Object.hasOwn(state.projectConfigs, name) ? state.projectConfigs[name] : sourceData.config;
   state.activeProject = name;
   const pending = state.pendingSettings?.[name];
   state.config = normalizeConfig(pending && !pending.needsReview ? pending.stateData.config : cached);
+  state.editingEntryId = "";
+  state.editingMaterialId = "";
+  if (elements.materialForm) switchMaterialDraft(previous, name);
+}
+
+function switchMaterialDraft(previous, next) {
+  const fields = [...elements.materialForm.querySelectorAll("input[id], select[id], textarea[id]")];
+  materialDrafts.set(previous, Object.fromEntries(fields.map(field => [field.id, field.value])));
+  const draft = materialDrafts.get(next);
+  const processes = state.config.processes.map(process => process.name);
+  fillSelect(elements.materialProcess, processes);
+  for (const field of fields) {
+    if (field === elements.materialProcess) {
+      field.value = processes.includes(draft?.materialProcess) ? draft.materialProcess : processes[0] || "";
+    } else {
+      field.value = draft?.[field.id] ?? (field === elements.materialDate ? isoToday : "");
+    }
+    field.removeAttribute("aria-invalid");
+  }
+  elements.materialForm.querySelectorAll(".input-error").forEach(hint => hint.remove());
 }
 
 function legacyLaborRate(name) {
@@ -3746,6 +3854,7 @@ function renderSyncState() {
   const conflictsView = elements.syncNotice.querySelector("[data-sync-conflicts]");
   conflictsView.replaceChildren();
   renderSyncConflicts(conflictsView);
+  renderPendingDeleteConflicts(conflictsView);
 }
 
 async function syncPayload(type, records, extra = {}) {
@@ -3753,6 +3862,14 @@ async function syncPayload(type, records, extra = {}) {
   const accessKey = getAccessKey();
   if (!endpoint || !accessKey) return false;
   if (navigator.onLine === false) return false;
+  const projectName = getActiveProjectName();
+  const recordType = type === "workEntries" ? "work" : type === "materialOrders" ? "material" : "";
+  const field = recordType === "work" ? "entries" : "materialOrders";
+  const key = recordType === "work" ? workSyncKey : materialContentKey;
+  let outgoing = records;
+  let guarded = false;
+  let expectedVersions;
+  let beforeById;
   syncInFlight += 1;
   try {
     if (extra.settingsUpdate === true) {
@@ -3762,24 +3879,29 @@ async function syncPayload(type, records, extra = {}) {
       const same = ["config", "projectSettings", "projects"].every(field => stableJson(before.stateData?.[field]) === stableJson(extra.stateData?.[field]));
       if (revision !== extra.expectedSettingsRevision && !(same && revision === extra.expectedSettingsRevision + 1)) return false;
     }
-    if (["workEntries", "materialOrders"].includes(type)) {
+    if (recordType) {
       const before = await loadSheetBackupJsonp(accessKey);
-      const field = type === "workEntries" ? "entries" : "materialOrders";
-      const kind = type === "workEntries" ? "work" : "material";
-      const remoteRows = type === "workEntries" ? before.workEntries : before.materialOrders;
+      const remoteRows = before[type];
       if (!Array.isArray(remoteRows) || before.scriptVersion !== REQUIRED_SCRIPT_VERSION) return false;
-      const key = kind === "work" ? workSyncKey : materialContentKey;
-      const remote = new Map(remoteRows.map((row) => [row.id, row]));
+      const remote = beforeById = new Map(remoteRows.map((row) => [row.id, row]));
       const blocked = records.filter((row) => {
         const server = remote.get(row.id);
-        return isDeletedRecord(kind, row) || (server ? key(server) !== key(row) && key(server) !== row._syncBase : Boolean(row._syncBase));
+        return isDeletedRecord(recordType, row, projectName) || (!(server && key(server) === key(row)) && !matchesRecordBase(server, row, key));
       });
       if (blocked.length) {
-        state[field] = state[field].map((row) => row.project === getActiveProjectName() && blocked.some((item) => item.id === row.id) ? { ...row, status: "conflict", _remoteConflict: remote.get(row.id) || null } : row);
-        saveState();
+        markRecordConflicts(field, projectName, key, blocked, remote);
         return false;
       }
-      if (records.every((row) => remote.has(row.id) && key(remote.get(row.id)) === key(row))) return true;
+      outgoing = records.filter(row => !remote.has(row.id) || key(remote.get(row.id)) !== key(row));
+      if (!outgoing.length) {
+        rememberSyncedVersions(field, projectName, key, records, remote);
+        return true;
+      }
+      guarded = before.recordWriteProtection === true;
+      if (guarded) {
+        expectedVersions = outgoing.map(row => [row.id, remote.has(row.id) ? remote.get(row.id)._recordVersion : null]);
+        if (expectedVersions.some(([, version]) => version !== null && !validRecordVersion(version))) return false;
+      }
     }
     await fetch(endpoint, {
       signal: AbortSignal.timeout(20000),
@@ -3788,11 +3910,12 @@ async function syncPayload(type, records, extra = {}) {
       headers: { "Content-Type": "text/plain;charset=utf-8" },
       body: JSON.stringify({
         spreadsheetId: getActiveProject().spreadsheetId || "",
-        project: getActiveProjectName(),
+        project: projectName,
         accessKey,
         type,
-        records: records.map((row) => Object.fromEntries(Object.entries(row).filter(([field]) => !field.startsWith("_")))),
-        ...extra
+        records: outgoing.map((row) => Object.fromEntries(Object.entries(row).filter(([field]) => !field.startsWith("_")))),
+        ...extra,
+        ...(guarded ? { expectedRecordVersions: expectedVersions } : {})
       })
     });
     if (type === "summarySnapshot") return true;
@@ -3809,21 +3932,26 @@ async function syncPayload(type, records, extra = {}) {
       }
       return ok;
     }
-    if (type === "workEntries") {
-      const remote = new Map((backup.workEntries || []).map((record) => [record.id, record]));
-      return records.every((record) => remote.has(record.id) && workSyncKey(remote.get(record.id)) === workSyncKey(record));
+    if (recordType) {
+      if (!Array.isArray(backup[type]) || (guarded && backup.recordWriteProtection !== true)) return false;
+      const remote = new Map(backup[type].map(row => [row.id, row]));
+      const remaining = records.filter(row => !remote.has(row.id) || key(remote.get(row.id)) !== key(row));
+      const conflicts = remaining.filter(row => {
+        const before = beforeById.get(row.id);
+        const after = remote.get(row.id);
+        if (!before || !after) return before !== after;
+        return guarded ? before._recordVersion !== after._recordVersion : key(before) !== key(after);
+      });
+      if (conflicts.length) markRecordConflicts(field, projectName, key, conflicts, remote);
+      if (remaining.length) return false;
+      rememberSyncedVersions(field, projectName, key, records, remote);
+      return true;
     }
-    if (type === "materialOrders") {
-      const remote = new Map((backup.materialOrders || []).map((record) => [record.id, record]));
-      return records.every((record) => remote.has(record.id) && materialContentKey(remote.get(record.id)) === materialContentKey(record));
-    }
-    if (type === "deleteWorkEntries") {
-      const ids = new Set((backup.workEntries || []).map((record) => record.id));
-      return records.every((record) => !ids.has(record.id));
-    }
-    if (type === "deleteMaterialOrders") {
-      const ids = new Set((backup.materialOrders || []).map((record) => record.id));
-      return records.every((record) => !ids.has(record.id));
+    if (type === "deleteWorkEntries" || type === "deleteMaterialOrders") {
+      const rows = type === "deleteWorkEntries" ? backup.workEntries : backup.materialOrders;
+      if (!Array.isArray(rows)) return false;
+      const ids = new Set(rows.map((row) => row.id));
+      return records.every((row) => !ids.has(row.id));
     }
     const remoteWork = new Map((backup.workEntries || []).map((record) => [record.id, record]));
     const remoteMaterials = new Map((backup.materialOrders || []).map((record) => [record.id, record]));
@@ -3834,6 +3962,30 @@ async function syncPayload(type, records, extra = {}) {
   } finally {
     syncInFlight -= 1;
   }
+}
+
+function validRecordVersion(version) {
+  return typeof version === "string" && /^[a-f0-9]{64}$/.test(version);
+}
+
+function markRecordConflicts(field, projectName, key, blocked, remote) {
+  const blockedById = new Map(blocked.map(row => [row.id, row]));
+  state[field] = state[field].map(row => {
+    const attempted = blockedById.get(row.id);
+    return row.project === projectName && attempted && key(row) === key(attempted)
+      ? { ...row, status: "conflict", _remoteConflict: remote.get(row.id) || null }
+      : row;
+  });
+  saveState();
+}
+
+function rememberSyncedVersions(field, projectName, key, records, remote) {
+  const sentById = new Map(records.map(row => [row.id, row]));
+  state[field].forEach(row => {
+    const sent = sentById.get(row.id);
+    const version = remote.get(row.id)?._recordVersion;
+    if (row.project === projectName && sent && key(row) === key(sent) && validRecordVersion(version)) row._recordVersion = version;
+  });
 }
 
 async function syncSharedBackup() {
@@ -3901,11 +4053,15 @@ function setManualSyncBusy(isBusy) {
 }
 
 function buildSharedStatePayload() {
+  const project = getActiveProjectName();
   return {
-    project: getActiveProjectName(),
+    project,
     savedAt: new Date().toISOString(),
     extraSummaryItems: projectExtraSummaryItems(),
-    deletedRecords: state.deletedRecords || { work: [], material: [] },
+    deletedRecords: {
+      work: state.deletedRecords.work.filter((row) => row.project === project),
+      material: state.deletedRecords.material.filter((row) => row.project === project)
+    },
     summaryRange: {
       start: elements.summaryStart.value || "",
       end: elements.summaryEnd.value || ""
@@ -3969,6 +4125,7 @@ async function restoreFromGoogleSheet(options = {}) {
     if (!scriptIsCurrent) {
       throw new Error("이 프로젝트의 Apps Script가 최신 보안 버전이 아닙니다. 최신 코드를 배포한 뒤 다시 접속해주세요.");
     }
+    migrateUnconfirmedDeletes(backup, projectName);
     const mergedDeletedRecords = mergeDeletedRecords(state.deletedRecords, stateData.deletedRecords);
     state.deletedRecords = mergedDeletedRecords;
 
@@ -4254,6 +4411,7 @@ function isDeletedRecord(type, record, projectName = getActiveProjectName()) {
   const deleted = normalizeDeletedRecords(state.deletedRecords)[type] || [];
   const id = record.id || "";
   if (!id) return false;
+  if (state.pendingDeletes.some((item) => item.project === projectName && item.type === type && item.id === id)) return true;
   const cutoff = Date.now() - 30 * 86400000;
   return deleted.some((item) => {
     if (item.project !== projectName) return false;
@@ -4287,33 +4445,20 @@ function mergeDeletedBucket(a = [], b = []) {
   return Array.from(map.values()).slice(-300);
 }
 
-async function verifyDeletedRecord(type, record) {
-  await wait(1200);
-  try {
-    const backup = await loadSheetBackupJsonp();
-    const rows = type === "work" ? normalizeEntries(backup.workEntries || []) : normalizeMaterialOrders(backup.materialOrders || []);
-    const id = record.id || "";
-    return !id || !rows.some((row) => row.id === id);
-  } catch {
-    return false;
+// Older clients only retained deletion markers. A remaining server row needs review
+// before retrying: the old client did not retain its acknowledged server version.
+function migrateUnconfirmedDeletes(backup, project) {
+  if (!state.legacyDeleteProjects?.includes(project)) return;
+  for (const [type, rows] of [["work", backup.workEntries], ["material", backup.materialOrders]]) {
+    const remote = new Map(rows.map((row) => [row.id, row]));
+    for (const marker of state.deletedRecords[type]) {
+      const row = remote.get(marker.id);
+      if (marker.project !== project || !row || !isDeletedRecord(type, row, project)) continue;
+      if (state.pendingDeletes.some((item) => item.project === project && item.type === type && item.id === marker.id)) continue;
+      state.pendingDeletes.push({project, type, id: marker.id, status: "conflict", remote: row});
+    }
   }
-}
-
-async function verifyDeletedRecordsCleared() {
-  const deleted = normalizeDeletedRecords(state.deletedRecords);
-  const projectName = getActiveProjectName();
-  const relevant = [...deleted.work, ...deleted.material].filter((item) => item.project === projectName);
-  if (!relevant.length) return true;
-  await wait(1200);
-  try {
-    const backup = await loadSheetBackupJsonp();
-    const workIds = new Set(normalizeEntries(backup.workEntries || []).map((entry) => entry.id).filter(Boolean));
-    const materialIds = new Set(normalizeMaterialOrders(backup.materialOrders || []).map((order) => order.id).filter(Boolean));
-    return deleted.work.filter((item) => item.project === projectName && item.id).every((item) => !workIds.has(item.id))
-      && deleted.material.filter((item) => item.project === projectName && item.id).every((item) => !materialIds.has(item.id));
-  } catch {
-    return false;
-  }
+  state.legacyDeleteProjects = state.legacyDeleteProjects.filter((name) => name !== project);
 }
 
 function wait(ms) {
@@ -4504,7 +4649,9 @@ function normalizeEntries(entries = []) {
     status: entry.status || "synced",
     createdAt: entry.createdAt || "",
     updatedAt: entry.updatedAt || "",
+    _recordVersion: entry._recordVersion,
     _syncBase: entry._syncBase,
+    _syncBaseVersion: entry._syncBaseVersion,
     _remoteConflict: entry._remoteConflict
   }));
 }
@@ -4527,7 +4674,9 @@ function normalizeMaterialOrders(materialOrders = []) {
     status: order.status || "synced",
     createdAt: order.createdAt || "",
     updatedAt: order.updatedAt || "",
+    _recordVersion: order._recordVersion,
     _syncBase: order._syncBase,
+    _syncBaseVersion: order._syncBaseVersion,
     _remoteConflict: order._remoteConflict
   }));
 }
@@ -4548,6 +4697,8 @@ function loadState() {
       projects: mergeProjects(parsed.projects || [], clone(seedState.projects)),
       extraSummaryItems: (parsed.extraSummaryItems || []).map((item) => ({ ...item, project: item.project || "제천2덕동골", type: item.type || "spent" })),
       deletedRecords: normalizeDeletedRecords(parsed.deletedRecords),
+      pendingDeletes: Array.isArray(parsed.pendingDeletes) ? parsed.pendingDeletes : [],
+      legacyDeleteProjects: parsed.legacyDeleteProjects || (parsed.pendingDeletes ? [] : uniqueValues(Object.values(normalizeDeletedRecords(parsed.deletedRecords)).flat().map((item) => item.project))),
       sheetEdits: parsed.sheetEdits || {},
       workForms: parsed.workForms || {},
       pendingShared: parsed.pendingShared || {},
@@ -4600,9 +4751,11 @@ function saveState() {
         const prior = old.get(row.project + ":" + row.id);
         if (["sent", "synced"].includes(row.status)) {
           delete row._syncBase;
+          delete row._syncBaseVersion;
           delete row._remoteConflict;
         } else if (prior && !row._syncBase && ["sent", "synced"].includes(prior.status) && key(row) !== key(prior)) {
           row._syncBase = key(prior);
+          row._syncBaseVersion = prior._recordVersion;
         }
       });
     }

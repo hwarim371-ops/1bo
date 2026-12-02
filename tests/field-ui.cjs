@@ -101,6 +101,33 @@ test("memo-only material bulk edit preserves unrelated historical invalid amount
   assert.equal(run('state.materialOrders[0].creditAmount'), 150);
 });
 
+test("material inputs follow their project across repeated switches and locks", () => {
+  const { run } = app();
+  run(`
+    for (const id of ["materialProcess", "materialDate", "materialProduct", "materialOrderAmount"]) {
+      elements[id] = { id, value: "", removeAttribute() {} };
+    }
+    const fields = [elements.materialProcess, elements.materialDate, elements.materialProduct, elements.materialOrderAmount];
+    elements.materialForm = { querySelectorAll: selector => selector === ".input-error" ? [] : fields };
+    fillSelect = () => {};
+    state.config.processes = [{name: "P 공정", subs: []}];
+    state.projectConfigs.Q = {...state.config, processes: [{name: "Q 공정", subs: []}]};
+    elements.materialProcess.value = "P 공정";
+    elements.materialDate.value = "2026-10-22";
+    elements.materialProduct.value = "P 현장용 철근";
+    elements.materialOrderAmount.value = "123000";
+    state.editingMaterialId = "P-row";
+    activateProject("Q");
+  `);
+  const values = () => JSON.parse(run('JSON.stringify(fields.map(field => field.value))'));
+  assert.deepEqual(values(), ["Q 공정", run("isoToday"), "", ""]);
+  assert.equal(run("state.editingMaterialId"), "");
+  run('elements.materialProduct.value = "Q 현장용 물품"; activateProject("P");');
+  assert.deepEqual(values(), ["P 공정", "2026-10-22", "P 현장용 철근", "123000"]);
+  run('activateProject("Q")');
+  assert.equal(run('elements.materialProduct.value'), "Q 현장용 물품");
+});
+
 test("switching to input does not render hidden tables or summaries", () => {
   const { run, context } = app();
   context.calls = [];

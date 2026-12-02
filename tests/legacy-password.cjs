@@ -20,9 +20,12 @@ function inspectConnectedData() {
 function doGet(e){const params=e.parameter;
   const auth = authorize_(params);
   const project=params.project;
+  const ss=getSpreadsheet_();
   if(params.action==='load'&&auth.ok)return {
       scriptVersion: SCRIPT_VERSION,
       project,
+      workEntries: readWorkEntries_(ss, project),
+      materialOrders: readMaterialOrders_(ss, project),
       ok:true
   };
   return auth;
@@ -36,6 +39,10 @@ function doPost(payload){const auth=authorize_(payload);if(!auth.ok)return auth;
       saveAppState_(ss, project, payload.stateData || {});
     }else if(payload.type==='replaceProjectData'){
       replaceProjectData_(ss, project, payload);
+    }else if(payload.type==='workEntries'){
+      payload.records.forEach(record => ss.work.set(record.id,record));
+    }else if(payload.type==='deleteWorkEntries'){
+      payload.records.forEach(record => ss.work.delete(record.id));
     }
     ss.writes++;return {ok:true};
   }finally{lock.releaseLock()}
@@ -48,10 +55,11 @@ function authorize_(payload) {
   return { ok: true };
 }`;
 function app() {
-  const cache=new Map(),props=new Map(),sheet={writes:0},requests=[];let now=0,callback=null,remote=null,loggedIn=true;
+  const cache=new Map(),props=new Map(),sheet={writes:0,work:new Map(),material:new Map()},requests=[];let now=0,callback=null,remote=null,loggedIn=true;
   const hash=text=>crypto.createHash("sha256").update(text).digest("hex");props.set("PROJECT_PASSWORD_SHA256",hash("original"));
   const context=vm.createContext({sha256_:hash,secureEqual_:(a,b)=>a===b,json_:v=>v,getSpreadsheet_:()=>sheet,
     readAppState_:()=>sheet.state||{},saveAppState_:(_,project,state)=>sheet.state=state,
+    readWorkEntries_:()=>[...sheet.work.values()],readMaterialOrders_:()=>[...sheet.material.values()],
     replaceProjectData_:(_,project,payload)=>sheet.state=payload.stateData,
     Date:class extends Date {static now(){return now}},
     UrlFetchApp:{fetch(url,options){
@@ -95,11 +103,28 @@ test("legacy preparer refuses unexpected or already patched sources",()=>{
   assert.throws(()=>prepare(prepare(fixture)));
 });
 
-test("legacy ordinary and replacement record sync preserve protected settings",()=>{
+test("legacy ordinary state sync preserves protected settings and full replacement cannot bypass record validation",()=>{
   const b=app();b.sheet.state={config:{labor:['original']},projectSettings:{constructionStartDate:'2026-01-01'},projects:[],settingsRevision:3};
-  for(const type of ['appState','replaceProjectData'])b.run(`doPost({type:'${type}',accessKey:'${b.hash('original')}',stateData:{config:{labor:['hijacked']},projectSettings:{},projects:[],settingsRevision:999,extraSummaryItems:[1]}})`);
+  assert.equal(b.run(`doPost({type:'appState',accessKey:'${b.hash('original')}',stateData:{config:{labor:['hijacked']},projectSettings:{},projects:[],settingsRevision:999,extraSummaryItems:[1]}}).ok`),true);
+  assert.equal(b.run(`doPost({type:'replaceProjectData',accessKey:'${b.hash('original')}',stateData:{extraSummaryItems:[2]}}).ok`),false);
   assert.equal(b.sheet.state.config.labor[0],'original');assert.equal(b.sheet.state.settingsRevision,3);assert.equal(b.sheet.state.extraSummaryItems[0],1);
   assert.equal(b.run(`doGet({parameter:{action:'load',accessKey:'${b.hash('original')}'}}).settingsProtection`),true);
+});
+
+test("prepared legacy endpoint checks the row version after acquiring its write lock", () => {
+  const b = app();
+  const auth = {project:"QA 현장",accessKey:b.hash("original")};
+  const post = data => b.run(`doPost(${JSON.stringify({...auth,...data})})`);
+  const load = () => b.run(`doGet({parameter:${JSON.stringify({...auth,action:"load"})}})`);
+  assert.equal(post({type:"workEntries",records:[{id:"a",memo:"initial",cost:100}],expectedRecordVersions:[["a",null]]}).ok, true);
+  const baseline = load();
+  assert.equal(baseline.recordWriteProtection, true);
+  const version = baseline.workEntries[0]._recordVersion;
+  b.onLock(() => assert.equal(post({type:"workEntries",records:[{id:"a",memo:"newer",cost:100}],expectedRecordVersions:[["a",version]]}).ok, true));
+  assert.equal(post({type:"workEntries",records:[{id:"a",memo:"initial",cost:50}],expectedRecordVersions:[["a",version]]}).ok, false);
+  assert.equal(post({type:"deleteWorkEntries",records:[{id:"a"}],expectedRecordVersions:[["a",version]]}).ok, false);
+  assert.equal(load().workEntries[0].memo, "newer");
+  assert.equal(load().workEntries[0].cost, 100);
 });
 
 test("legacy mutations and state require a central admin session even for the Google owner",()=>{

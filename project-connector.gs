@@ -137,9 +137,9 @@ function doGet(e) {
     if (params.action !== "load") throw new Error("지원하지 않는 요청입니다.");
     const project = authorize_(params);
     const ss = SpreadsheetApp.openById(project.spreadsheetId);
-    return json_({ ok: true, scriptVersion: COMPATIBLE_VERSION, settingsProtection: true, project: project.name,
-      workEntries: readRecords_(ss.getSheetByName("업무현황"), WORK_FIELDS, project.name),
-      materialOrders: readRecords_(ss.getSheetByName("자재현황"), MATERIAL_FIELDS, project.name),
+    return json_({ ok: true, scriptVersion: COMPATIBLE_VERSION, settingsProtection: true, recordWriteProtection: RECORD_WRITE_PROTECTION, project: project.name,
+      workEntries: versionedRecords_("workEntries", readRecords_(ss.getSheetByName("업무현황"), WORK_FIELDS, project.name)),
+      materialOrders: versionedRecords_("materialOrders", readRecords_(ss.getSheetByName("자재현황"), MATERIAL_FIELDS, project.name)),
       stateData: readState_(ss, project.name), summarySnapshot: [] }, params.callback);
   } catch (error) {
     if (params.action === "manage") return HtmlService.createHtmlOutput('<html lang="ko"><meta name="viewport" content="width=device-width, initial-scale=1"><body style="font:16px sans-serif;padding:32px"><h2>구글 관리자 로그인이 필요합니다</h2><p>스크립트를 배포한 구글 계정으로 로그인한 브라우저에서 다시 열어주세요.</p><p>일반 사용자는 업무일지에서 프로젝트 비밀번호로 접속하면 됩니다.</p></body></html>');
@@ -200,12 +200,11 @@ function doPost(e) {
       const fields = work ? WORK_FIELDS : MATERIAL_FIELDS;
       const sheet = ss.getSheetByName(work ? "업무현황" : "자재현황");
       const removing = input.type.startsWith("delete");
-      const ids = records.map((r) => String(r.id || ""));
-      if (ids.some((id) => !/^[\w-]{1,100}$/.test(id)) || new Set(ids).size !== ids.length) throw new Error("기록 ID가 없거나 중복됩니다.");
       const current = readRecords_(sheet, fields, project.name);
-      const byId = new Map(current.map((r) => [r.id, r]));
-      if (removing) ids.forEach((id) => byId.delete(id));
-      else records.forEach((r) => byId.set(r.id, { ...r, project: project.name }));
+      checkRecordWrite_(work ? "workEntries" : "materialOrders", input.records, input.expectedRecordVersions, current, removing);
+      const byId = new Map(current.map((r) => [String(r.id), r]));
+      if (removing) records.forEach((r) => byId.delete(String(r.id)));
+      else records.forEach((r) => byId.set(String(r.id), { ...r, id: String(r.id), project: project.name }));
       const rows = [...byId.values()].map((r) => fields.map((key) => {
         if (key === "project") return cell_(project.name);
         if (key === "contractFlag") return r[key] ? "Y" : "";
