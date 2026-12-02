@@ -36,6 +36,7 @@ function backend() {
   run(fs.readFileSync(path.join(__dirname,"..","admin-auth.gs"),"utf8"));
   run(fs.readFileSync(path.join(__dirname,"..","settings-guard.gs"),"utf8"));
   run(fs.readFileSync(path.join(__dirname,"..","record-write-guard.gs"),"utf8"));
+  run(fs.readFileSync(path.join(__dirname,"..","settlement-snapshot.gs"),"utf8"));
   run("setupConnector()");
   run('setupAdministrator({password:"0123",confirm:"0123"})');
   const token = run('loginAdministrator("0123").token');
@@ -82,6 +83,29 @@ test("a stale writer or deletion arriving behind another writer cannot change an
   assert.equal(b.post({type:"deleteWorkEntries",records:[{id:"shared"}],expectedRecordVersions:[["shared",latest._recordVersion]]}).ok, true);
   assert.equal(b.post({type:"deleteWorkEntries",records:[{id:"shared"}],expectedRecordVersions:[["shared",latest._recordVersion]]}).ok, true);
   assert.equal(b.post({type:"workEntries",records:[original],expectedRecordVersions:[["shared",latest._recordVersion]]}).ok, false);
+});
+
+test("the shared summary uses all saved rows read under the write lock, regardless of incoming totals", () => {
+  const b = backend();
+  b.create();
+  b.advance(Date.parse("2026-12-02T12:00:00Z"));
+  assert.equal(b.post({type:"workEntries",records:[
+    {id:"older",date:"2026-11-10",cost:900000,costType:"인건비",paymentStatus:"완납"},
+    {id:"newer",date:"2026-12-02",cost:100000,costType:"장비대",paymentStatus:"외상"},
+    {id:"sameDay",date:"2026-12-02",cost:5000,paymentStatus:"카드결제"}
+  ]}).ok, true);
+  b.onLock(() => assert.equal(b.post({type:"materialOrders",records:[{id:"thirdClient",orderAmount:20000,creditAmount:3000}]}).ok, true));
+  for (const filteredTotal of [100000, 900000]) {
+    assert.equal(b.post({type:"summarySnapshot",records:[{group:"총괄",name:"총공사비",value:filteredTotal}]}).ok, true);
+    const values = JSON.parse(b.run(`JSON.stringify(Object.fromEntries(
+      SpreadsheetApp.openById(readProject_("새 현장").spreadsheetId).getSheetByName("최종현황")
+        .getRange(2, 1, 10, 6).getValues().map((row) => [row[2], row[3]])))`));
+    assert.equal(values["총공사비"], 1025000);
+    assert.equal(values["현지출액"], 922000);
+    assert.equal(values["외상"], 103000);
+    assert.equal(values["작업일"], "2일");
+    assert.equal(values["공사 시작일"], "2026-11-10");
+  }
 });
 
 test("new project provisions one sheet, idempotent retries never reset password",()=>{
@@ -162,11 +186,30 @@ test("browser administrator callback is origin-bound, nonce-bound and only retur
 test("central project password can edit records but cannot overwrite manager settings",()=>{
   const b=backend();b.create();const settings={config:{labor:['owner']},projectSettings:{constructionStartDate:'2026-01-01'},projects:[]};
   assert.equal(b.post({type:'appState',stateData:settings,settingsUpdate:true,expectedSettingsRevision:0,adminToken:b.token}).ok,true);
-  assert.equal(b.post({type:'appState',stateData:{config:{labor:['staff']},extraSummaryItems:[{amount:5}]}}).ok,true);
+  assert.equal(b.post({type:'appState',stateData:{config:{labor:['staff']}},extraSummaryChanges:[{id:"expense",before:null,value:{amount:5}}]}).ok,true);
   assert.deepEqual(b.get().stateData.config,settings.config);assert.equal(b.get().stateData.extraSummaryItems[0].amount,5);
   assert.equal(b.post({type:'appState',stateData:settings,settingsUpdate:true,expectedSettingsRevision:1}).ok,false);
   assert.equal(b.post({type:'workEntries',records:[{id:'staff-work',cost:12}]}).ok,true);
   assert.equal(b.get().settingsProtection,true);
+});
+
+test("managed app state writes preserve other clients' expenses and reject a stale change atomically", () => {
+  const b = backend(); b.create();
+  assert.equal(b.get().extraSummaryProtection, true);
+  const a = { name:"처리비", date:"2026-11-01", amount:55000, type:"spent" };
+  const c = { name:"운반비", date:"2026-11-02", amount:10000, type:"credit" };
+  assert.equal(b.post({type:"appState",extraSummaryChanges:[{id:"a", before:null, value:a}]}).ok, true);
+  assert.equal(b.post({type:"appState",stateData:{extraSummaryItems:[],savedAt:"later"}}).ok, true);
+  assert.equal(b.get().stateData.extraSummaryItems[0].amount, 55000);
+  b.onLock(() => assert.equal(b.post({
+    type:"appState",extraSummaryChanges:[{id:"a", before:a, value:{...a,date:"2026-11-04"}}]
+  }).ok, true));
+  const rejected = b.post({type:"appState",extraSummaryChanges:[{id:"c",before:null,value:c},{id:"a",before:a,value:null}]});
+  assert.equal(rejected.ok, false);
+  assert.deepEqual(b.get().stateData.extraSummaryItems.map(row => [row.id,row.date]), [["a","2026-11-04"]]);
+  assert.equal(b.post({type:"appState",extraSummaryChanges:[{id:"c",before:null,value:c}]}).ok,true);
+  assert.equal(b.post({type:"appState",extraSummaryChanges:[{id:"c",before:null,value:c}]}).ok,true);
+  assert.deepEqual(b.get().stateData.extraSummaryItems.map(row => row.id), ["a","c"]);
 });
 
 test("administrator setup script compiles and never stores password in browser persistence",()=>{

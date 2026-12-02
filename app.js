@@ -45,6 +45,7 @@ const seedState = {
   summaryTab: "total",
   summaryFocus: {},
   extraSummaryItems: [],
+  pendingExtraChanges: [],
   deletedRecords: { work: [], material: [] },
   pendingDeletes: [],
   editingEntryId: "",
@@ -831,6 +832,13 @@ function getSubProcesses(mainProcess) {
   return process ? process.subs : [];
 }
 
+const WORK_PROCESS_ERROR = "선택한 주공정에 등록된 부공정을 선택해주세요.";
+
+function hasInvalidWorkProcessChange({ mainProcess, subProcess }, original = {}) {
+  if (mainProcess === original.mainProcess && subProcess === original.subProcess) return false;
+  return !subProcess || !getSubProcesses(mainProcess).includes(subProcess);
+}
+
 function optionsHtml(values, selected, labels = {}) {
   const hasBlank = values.some((value) => value === "");
   const source = selected && !values.includes(selected) ? [...values, selected] : values;
@@ -959,6 +967,10 @@ function buildEntriesFromForm() {
 
   if (!formDate || !mainProcess || !subProcess) {
     showInputError(!formDate ? elements.entryDate : !mainProcess ? elements.mainProcess : elements.subProcess, "날짜, 주공정, 부공정을 먼저 선택해주세요.");
+    return null;
+  }
+  if (hasInvalidWorkProcessChange({ mainProcess, subProcess })) {
+    showInputError(elements.subProcess, WORK_PROCESS_ERROR);
     return null;
   }
 
@@ -1113,7 +1125,8 @@ function updateRecordsSyncStatus(field, saved, status, key) {
 
 function pendingRecords() {
   const edited = [...projectEntries(), ...projectMaterialOrders()].filter((row) => ["local", "sending", "failed", "conflict"].includes(row.status));
-  return [...edited, ...state.pendingDeletes.filter((item) => item.project === getActiveProjectName())];
+  const project = getActiveProjectName();
+  return [...edited, ...state.pendingDeletes.filter((item) => item.project === project), ...pendingExtraChanges(project)];
 }
 
 function matchesRecordBase(server, row, key) {
@@ -1140,19 +1153,22 @@ function mergeProjectRecords(localRows, remoteRows, projectName, type) {
   return [...localRows.filter((row) => row.project !== projectName), ...merged.values()];
 }
 
-async function retryPendingRecords() {
+async function retryPendingRecords({ refreshSummary = false } = {}) {
   if (retryingPending || savingWork || savingMaterial || syncInFlight || !getAccessKey() || navigator.onLine === false || document.body.classList.contains("project-locked")) return false;
   retryingPending = true;
   renderSyncState();
   try {
+    let summaryNeedsRefresh = refreshSummary;
     for (const [field, type, key] of [["entries", "workEntries", workSyncKey], ["materialOrders", "materialOrders", materialContentKey]]) {
       const rows = state[field].filter((row) => row.project === getActiveProjectName() && ["local", "failed", "sending"].includes(row.status));
       if (!rows.length) continue;
       const sent = await syncPayload(type, rows);
       updateRecordsSyncStatus(field, rows, sent ? "sent" : "failed", key);
+      if (sent) summaryNeedsRefresh = true;
     }
     await retryPendingDeletes();
-    if (state.pendingShared[getActiveProjectName()]) await syncSharedBackup();
+    if (state.pendingShared[getActiveProjectName()] || pendingExtraChanges().some(item => item.status !== "conflict")) await syncSharedBackup();
+    else if (summaryNeedsRefresh) await syncSharedSummarySnapshot();
     renderLogs();
     renderMaterialTable();
     renderSummary();
@@ -1291,6 +1307,7 @@ function renderSyncConflicts(container) {
       container.append(details);
     });
   }
+  renderExtraConflicts(container);
 }
 
 async function resolveSyncConflict(type, id, useLocal) {
@@ -1601,7 +1618,7 @@ function renderLogs() {
   elements.logTableBody.querySelectorAll("[data-edit]").forEach((button) => {
     button.addEventListener("click", () => beginEntryEdit(button.dataset.edit));
   });
-  elements.logTableBody.querySelectorAll("[data-inline-main]").forEach((select) => {
+  elements.logTableBody.querySelectorAll("[data-editing-entry] [data-inline-main]").forEach((select) => {
     select.addEventListener("change", () => refreshInlineSubProcess(select.closest("tr")));
   });
   elements.logTableBody.querySelectorAll("[data-detail-toggle]").forEach((button) => {
@@ -1970,14 +1987,15 @@ function cancelEntryEdit() {
   renderEditState();
 }
 
-function refreshInlineSubProcess(row) {
+function refreshInlineSubProcess(row, original) {
   if (!row) return;
   const main = row.querySelector("[data-field='mainProcess']")?.value || "";
   const sub = row.querySelector("[data-inline-sub]");
   if (!sub) return;
-  const current = sub.value;
   fillSelect(sub, ["", ...getSubProcesses(main)]);
-  ensureSelectValue(sub, current);
+  sub.options[0].textContent = "부공정 선택";
+  if (!sub.value && main === original?.mainProcess) ensureSelectValue(sub, original.subProcess);
+  return sub;
 }
 
 function markSheetCellDirty(input) {
@@ -1988,17 +2006,20 @@ function markSheetCellDirty(input) {
   const original = (type === "work" ? projectEntries() : projectMaterialOrders()).find((entry) => entry.id === id);
   if (!original) return;
   const edits = sheetEdits(type);
-  const field = input.dataset.field;
-  const before = edits[id]?.[field]?.before ?? original[field] ?? "";
-  const value = input.value;
-  if (String(value) === String(before)) {
-    if (edits[id]) delete edits[id][field];
-    if (edits[id] && !Object.keys(edits[id]).length) delete edits[id];
-    delete input.dataset.dirty;
-  } else {
-    (edits[id] ||= {})[field] = { before, value };
-    input.dataset.dirty = "true";
+  const sub = type === "work" && input.dataset.field === "mainProcess" ? refreshInlineSubProcess(row, original) : null;
+  for (const cell of sub ? [input, sub] : [input]) {
+    const field = cell.dataset.field;
+    const before = edits[id]?.[field]?.before ?? original[field] ?? "";
+    const value = cell.value;
+    if (String(value) === String(before)) {
+      if (edits[id]) delete edits[id][field];
+      delete cell.dataset.dirty;
+    } else {
+      (edits[id] ||= {})[field] = { before, value };
+      cell.dataset.dirty = "true";
+    }
   }
+  if (edits[id] && !Object.keys(edits[id]).length) delete edits[id];
   row.dataset.dirty = String(Boolean(edits[id]));
   saveState();
   renderEditState();
@@ -2023,12 +2044,13 @@ function applySheetDraftToRow(row, original, type) {
     else input.value = edit.value;
     input.dataset.dirty = "true";
   }
+  if (type === "work" && "mainProcess" in edits) refreshInlineSubProcess(row);
   row.dataset.dirty = String(Object.keys(edits).length > 0);
 }
 
 function patchedRecord(original, edits, type) {
   const numeric = type === "work" ? ["workAmount", "cost"] : ["orderAmount", "creditAmount", "lowPrice", "highPrice"];
-  const required = type === "work" ? ["date", "mainProcess", "subProcess"] : ["date", "process", "product"];
+  const required = type === "work" ? ["date"] : ["date", "process", "product"];
   const updated = { ...original };
   for (const [field, edit] of Object.entries(edits)) {
     if (String(original[field] ?? "") !== String(edit.before ?? "")) {
@@ -2042,6 +2064,7 @@ function patchedRecord(original, edits, type) {
       updated[field] = edit.value;
     }
   }
+  if (type === "work" && hasInvalidWorkProcessChange(updated, original)) throw new Error(WORK_PROCESS_ERROR);
   if (type === "material" && ("orderAmount" in edits || "creditAmount" in edits)) validateMaterialAmounts(updated);
   return { ...updated, updatedAt: new Date().toISOString(), status: getSyncEndpoint() ? "sending" : "local" };
 }
@@ -2115,6 +2138,10 @@ async function saveInlineEntry(row) {
 
   if (!updated.date || !updated.mainProcess || !updated.subProcess) {
     window.alert("날짜, 주공정, 부공정은 비울 수 없습니다.");
+    return;
+  }
+  if (hasInvalidWorkProcessChange(updated, original)) {
+    showInputError(row.querySelector("[data-inline-sub]"), WORK_PROCESS_ERROR);
     return;
   }
 
@@ -2247,6 +2274,11 @@ async function applyLogBulkEdit() {
 
   if (field === "costType" && !["인건비", "장비대"].includes(parsed.value)) {
     window.alert("비용 구분은 인건비 또는 장비대로 입력해주세요.");
+    return;
+  }
+  if ((field === "mainProcess" || field === "subProcess")
+    && targets.some(entry => hasInvalidWorkProcessChange({ ...entry, [field]: parsed.value }, entry))) {
+    window.alert("선택한 값과 맞지 않는 주공정·부공정 조합이 있습니다. 대상 행을 다시 검색하거나 표 수정모드에서 두 값을 함께 변경해주세요.");
     return;
   }
 
@@ -3496,14 +3528,40 @@ function addSummaryExtraItem() {
     window.alert("추가 항목명과 금액을 입력해주세요.");
     return;
   }
-  state.extraSummaryItems.push({ id: cryptoId(), project: getActiveProjectName(), name, amount, date: elements.summaryExtraDate.value, type: elements.summaryExtraType.value || "spent" });
+  const row = { id: cryptoId(), project: getActiveProjectName(), name, amount, date: elements.summaryExtraDate.value, type: elements.summaryExtraType.value || "spent" };
   elements.summaryExtraName.value = "";
   elements.summaryExtraAmount.value = "";
   elements.summaryExtraType.value = "spent";
+  queueExtraChange(null, row);
+}
+
+function queueExtraChange(before, value) {
+  const { id } = value || before;
+  const project = getActiveProjectName();
+  if (value) value = { ...value, project };
+  const pending = state.pendingExtraChanges.find(item => item.id === id && item.project === project);
+  const change = pending ? { ...pending, value } : { id, project, before, value, status: "failed" };
+  state.pendingExtraChanges = state.pendingExtraChanges.filter(item => item !== pending).concat(change);
+  setLocalExtraChange(project, id, value);
   saveState();
   renderSummary();
   renderMetrics();
-  queueSharedBackup();
+  renderSyncState();
+  if (!getAccessKey()) return;
+  if (sharedBackupTask) {
+    sharedBackupTask.finally(() => {
+      if (getActiveProjectName() === project && getAccessKey() && change.status !== "conflict" && state.pendingExtraChanges.includes(change)) return syncSharedBackup();
+    }).catch(() => renderSyncState());
+  } else if (!syncInFlight && !retryingPending) {
+    syncSharedBackup().catch(() => renderSyncState());
+  }
+}
+
+function setLocalExtraChange(project, id, value) {
+  const index = state.extraSummaryItems.findIndex(row => row.id === id && (row.project || "제천2덕동골") === project);
+  if (index >= 0 && !value) state.extraSummaryItems.splice(index, 1);
+  if (value && index >= 0) state.extraSummaryItems[index] = value;
+  if (value && index < 0) state.extraSummaryItems.push(value);
 }
 
 function renderSummaryExtraList() {
@@ -3518,25 +3576,56 @@ function renderSummaryExtraList() {
     date.value = item.date || "";
     date.setAttribute("aria-label", item.name + " 발생일");
     date.addEventListener("change", () => {
-      item.date = date.value;
-      saveState();
-      renderSummary();
-      queueSharedBackup();
+      queueExtraChange(item, { ...item, date: date.value });
     });
     const remove = document.createElement("button");
     remove.type = "button";
     remove.textContent = "삭제";
     remove.addEventListener("click", () => {
       if (!window.confirm(item.name + " 추가항목을 삭제할까요?")) return;
-      state.extraSummaryItems = state.extraSummaryItems.filter((entry) => entry.id !== item.id);
-      saveState();
-      renderSummary();
-      renderMetrics();
-      queueSharedBackup();
+      queueExtraChange(item, null);
     });
     chip.append(label, date, remove);
     elements.summaryExtraList.append(chip);
   });
+}
+
+function renderExtraConflicts(container) {
+  pendingExtraChanges().filter(item => item.status === "conflict").forEach(item => {
+    const details = document.createElement("details");
+    const title = document.createElement("summary");
+    title.textContent = "정산 추가항목 · " + (item.value || item.remote || item.before)?.name;
+    const text = document.createElement("p");
+    const display = row => row ? [row.name, row.date || "날짜 없음", formatMoney(row.amount), row.type === "credit" ? "외상" : "지급"].join(" · ") : "항목 없음";
+    text.textContent = "기기 " + display(item.value) + " / 시트 " + display(item.remote);
+    details.append(title, text);
+    for (const [label, useLocal] of [["시트 값 선택", false], ["기기 값 선택 후 전송", true]]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "secondary-btn";
+      button.textContent = label;
+      button.addEventListener("click", () => resolveExtraConflict(item, useLocal));
+      details.append(button);
+    }
+    container.append(details);
+  });
+}
+
+function resolveExtraConflict(item, useLocal) {
+  if (syncInFlight || retryingPending || sharedBackupTask || !state.pendingExtraChanges.includes(item)) return;
+  if (!window.confirm(useLocal ? "기기 값을 저장할까요?" : "시트 값을 이 기기에 적용할까요?")) return;
+  downloadLocalBackup();
+  state.pendingExtraChanges = state.pendingExtraChanges.filter(change => change !== item);
+  if (useLocal) {
+    state.pendingExtraChanges.push({ id: item.id, project: item.project, before: item.remote, value: item.value, status: "failed" });
+  } else {
+    setLocalExtraChange(item.project, item.id, item.remote);
+  }
+  saveState();
+  renderSummary();
+  renderMetrics();
+  renderSyncState();
+  if (useLocal && getAccessKey()) syncSharedBackup().catch(() => renderSyncState());
 }
 
 function summaryLedgerRows(workRows, materialRows, extras) {
@@ -3924,7 +4013,8 @@ async function syncPayload(type, records, extra = {}) {
     const backup = await loadSheetBackupJsonp(accessKey);
     if (backup.scriptVersion !== REQUIRED_SCRIPT_VERSION) return false;
     if (type === "appState") {
-      const fields = extra.settingsUpdate ? ["config", "projectSettings", "projects"] : ["extraSummaryItems", "deletedRecords", "summaryRange"];
+      const fields = extra.settingsUpdate ? ["config", "projectSettings", "projects"]
+        : ["extraSummaryItems", "deletedRecords", "summaryRange"].filter(field => Object.hasOwn(extra.stateData || {}, field));
       const ok = fields.every(field => stableJson(backup.stateData?.[field]) === stableJson(extra.stateData?.[field]));
       if (extra.settingsUpdate && ok) {
         state.settingsRevisions ||= {};
@@ -3992,20 +4082,26 @@ async function syncSharedBackup() {
   if (!getSyncEndpoint()) return false;
   if (sharedBackupTask) return sharedBackupTask;
   const projectName = getActiveProjectName();
-  if (!state.pendingShared[projectName]) state.pendingShared[projectName] = buildSharedStatePayload();
   sharedBackupTask = (async () => {
     try {
       while (state.pendingShared[projectName]) {
-        const stateData = state.pendingShared[projectName];
+        const pending = state.pendingShared[projectName];
+        const { extraSummaryItems, config, projectSettings, projects, ...stateData } = pending;
+        let request = stateData;
+        const backup = await loadSheetBackupJsonp();
+        if (backup.scriptVersion !== REQUIRED_SCRIPT_VERSION) return false;
+        if (backup.settingsProtection !== true) request = { ...backup.stateData, ...stateData };
+        reconcileExtraSummary(projectName, backup.stateData);
         saveState();
-        const ok = await syncPayload("appState", [], { stateData });
+        const ok = await syncPayload("appState", [], { stateData: request });
         if (!ok) return false;
-        if (state.pendingShared[projectName] === stateData) {
+        if (state.pendingShared[projectName] === pending) {
           delete state.pendingShared[projectName];
           saveState();
         }
       }
-      await syncPayload("summarySnapshot", buildSummarySnapshotRows());
+      await syncExtraSummaryChanges(projectName);
+      await syncSharedSummarySnapshot();
       return true;
     } finally {
       sharedBackupTask = null;
@@ -4025,7 +4121,7 @@ function queueSharedBackup() {
 }
 
 async function syncCurrentProjectSnapshot() {
-  return retryPendingRecords();
+  return retryPendingRecords({ refreshSummary: true });
 }
 
 async function pushCurrentProjectToGoogleSheet() {
@@ -4035,7 +4131,7 @@ async function pushCurrentProjectToGoogleSheet() {
     return;
   }
   // Send only unacknowledged records. A stale browser must never replace the entire sheet.
-  const ok = await retryPendingRecords();
+  const ok = await syncCurrentProjectSnapshot();
   window.alert(ok ? "미전송 기록의 시트 저장을 확인했습니다." : "미전송 또는 충돌 기록이 남아 있습니다. 상단 안내에서 확인해주세요.");
 }
 
@@ -4057,7 +4153,6 @@ function buildSharedStatePayload() {
   return {
     project,
     savedAt: new Date().toISOString(),
-    extraSummaryItems: projectExtraSummaryItems(),
     deletedRecords: {
       work: state.deletedRecords.work.filter((row) => row.project === project),
       material: state.deletedRecords.material.filter((row) => row.project === project)
@@ -4069,30 +4164,149 @@ function buildSharedStatePayload() {
   };
 }
 
-function buildSummarySnapshotRows() {
-  const workRows = filteredWorkRows();
-  const materialRows = filteredMaterialRows();
-  const totals = calculateTotals(workRows, materialRows);
-  const operationStats = calculateOperationStats();
+function pendingExtraChanges(project = getActiveProjectName()) {
+  return state.pendingExtraChanges.filter(item => item.project === project);
+}
+
+function extraSummaryRows(stateData, project) {
+  const rows = stateData?.extraSummaryItems;
+  if (rows === undefined) return [];
+  if (!Array.isArray(rows) || rows.some(row => !row || typeof row !== "object" || Array.isArray(row))) return null;
+  const used = new Set(rows.map(row => row.id).filter(id => typeof id === "string" && id));
+  const seen = new Set();
+  return rows.map((row, index) => {
+    let id = row.id;
+    if (typeof id !== "string" || !id || seen.has(id)) {
+      id = "legacy-extra-" + index;
+      while (used.has(id)) id += "-";
+      used.add(id);
+    }
+    seen.add(id);
+    return { ...row, id, project, type: row.type === "credit" ? "credit" : "spent" };
+  });
+}
+
+function sameExtraSummary(a, b) {
+  const values = row => row == null ? null : [row.name ?? "", row.date ?? "", row.amount ?? "", row.type === "credit" ? "credit" : "spent"];
+  return stableJson(values(a)) === stableJson(values(b));
+}
+
+function reconcileExtraSummary(project, serverState, attempted = []) {
+  const remoteRows = extraSummaryRows(serverState, project);
+  if (!remoteRows) return false;
+  const remote = new Map(remoteRows.map(row => [row.id, row]));
+  const visible = new Map(remote);
+  const remaining = [];
+  const sent = new Map(attempted.map(change => [change.id, change]));
+  const changes = pendingExtraChanges(project);
+  const legacySnapshot = state.pendingShared[project]?.extraSummaryItems;
+  const legacyRows = legacySnapshot ?? (serverState?.extraSummaryItems === undefined
+    ? state.extraSummaryItems.filter(row => (row.project || "제천2덕동골") === project) : null);
+  if (Array.isArray(legacyRows)) {
+    for (const value of extraSummaryRows({ extraSummaryItems: legacyRows }, project) || []) {
+      if (changes.some(item => item.id === value.id) || sameExtraSummary(value, remote.get(value.id))) continue;
+      const legacyMatch = !remote.has(value.id) && remoteRows.some(row => row.id.startsWith("legacy-extra-") && sameExtraSummary(value, row));
+      if (!legacyMatch) changes.push({ id: value.id, project, value, before: null, status: "conflict" });
+    }
+    if (Array.isArray(legacySnapshot)) delete state.pendingShared[project].extraSummaryItems;
+  }
+  for (let item of changes) {
+    const server = remote.get(item.id) || null;
+    if (sameExtraSummary(server, item.value)) continue;
+    const previous = sent.get(item.id);
+    if (previous && previous !== item && sameExtraSummary(server, previous.value)) {
+      item = { ...item, before: server, status: "failed" };
+    }
+    if (item.status === "conflict" || !sameExtraSummary(server, item.before)) {
+      item = { ...item, status: "conflict", remote: server };
+    }
+    if (item.value) visible.set(item.id, item.value);
+    else visible.delete(item.id);
+    remaining.push(item);
+  }
+  state.pendingExtraChanges = state.pendingExtraChanges.filter(change => change.project !== project).concat(remaining);
+  state.extraSummaryItems = state.extraSummaryItems.filter(row => (row.project || "제천2덕동골") !== project).concat([...visible.values()]);
+  return true;
+}
+
+async function syncExtraSummaryChanges(project) {
+  if (!pendingExtraChanges(project).some(item => item.status !== "conflict")) return;
+  try {
+    let backup = await loadSheetBackupJsonp();
+    while (backup.scriptVersion === REQUIRED_SCRIPT_VERSION && reconcileExtraSummary(project, backup.stateData)) {
+      const batch = pendingExtraChanges(project).filter(item => item.status !== "conflict");
+      saveState();
+      if (!batch.length) break;
+      const changes = batch.map(({ id, before, value }) => ({ id, before, value }));
+      let patched = { extraSummaryChanges: changes, stateData: {} };
+      if (backup.extraSummaryProtection !== true) {
+        const merged = new Map(extraSummaryRows(backup.stateData, project).map(row => [row.id, row]));
+        changes.forEach(({ id, value }) => value ? merged.set(id, value) : merged.delete(id));
+        patched = { stateData: { ...backup.stateData, extraSummaryItems: [...merged.values()] } };
+      }
+      await syncPayload("appState", [], patched);
+      backup = await loadSheetBackupJsonp();
+      if (backup.scriptVersion !== REQUIRED_SCRIPT_VERSION || !reconcileExtraSummary(project, backup.stateData, batch)) break;
+      saveState();
+      const remaining = pendingExtraChanges(project).filter(item => item.status !== "conflict");
+      if (remaining.length === batch.length && remaining.every((item, index) => item === batch[index])) break;
+    }
+  } catch {
+    // The device queue stays intact until a readback confirms the change.
+  } finally {
+    if (state.activeView === "summary") renderSummary();
+  }
+}
+
+async function syncSharedSummarySnapshot() {
+  try {
+    const backup = await loadSheetBackupJsonp();
+    if (backup.scriptVersion !== REQUIRED_SCRIPT_VERSION || !Array.isArray(backup.workEntries) || !Array.isArray(backup.materialOrders)) return false;
+    if (!backup.stateData || typeof backup.stateData !== "object" || Array.isArray(backup.stateData)) return false;
+    if (reconcileExtraSummary(getActiveProjectName(), backup.stateData)) {
+      saveState();
+      if (state.activeView === "summary") renderSummary();
+    }
+    return await syncPayload("summarySnapshot", buildSummarySnapshotRows(backup));
+  } catch {
+    return false;
+  }
+}
+
+function buildSummarySnapshotRows(backup) {
+  const { workEntries: workRows, materialOrders: materialRows, stateData } = backup;
+  const extras = Array.isArray(stateData?.extraSummaryItems) ? stateData.extraSummaryItems.filter((item) => item && typeof item === "object") : [];
+  const totals = calculateTotals(workRows, materialRows, extras);
+  const endDate = new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10);
+  const workDates = workRows.map((row) => row.date).filter(isSnapshotDate);
+  const materialDates = materialRows.map((row) => row.date).filter(isSnapshotDate);
+  const configuredStart = stateData?.projectSettings?.constructionStartDate;
+  const startDate = isSnapshotDate(configuredStart) ? configuredStart : [...workDates, ...materialDates].sort()[0] || "";
+  const workDays = countUnique(workDates.filter((date) => date >= startDate && date <= endDate));
+  const elapsedDays = startDate && startDate <= endDate ? (Date.parse(endDate) - Date.parse(startDate)) / 86400000 + 1 : 0;
 
   return [
     { group: "총괄", name: "총공사비", value: totals.totalCost, type: "금액" },
     { group: "총괄", name: "현지출액", value: totals.paidAmount, type: "금액" },
     { group: "총괄", name: "외상", value: totals.credit, type: "금액" },
-    ...filteredExtraSummaryItems().map((item) => ({
+    ...extras.map((item) => ({
       group: "추가항목",
       name: item.name,
       value: amountOf(item.amount),
       type: item.type === "credit" ? "외상" : "현지출액"
     })),
-    { group: "일정", name: "공사 시작일", value: operationStats.startDate || "", type: "날짜" },
-    { group: "일정", name: "작업일", value: `${operationStats.workDays}일`, type: "일수" },
-    { group: "일정", name: "경과일", value: `${operationStats.elapsedDays}일`, type: "일수" },
+    { group: "일정", name: "공사 시작일", value: startDate, type: "날짜" },
+    { group: "일정", name: "작업일", value: `${workDays}일`, type: "일수" },
+    { group: "일정", name: "경과일", value: `${elapsedDays}일`, type: "일수" },
     { group: "비용분석", name: "인건비", value: totals.laborCost, type: "금액" },
     { group: "비용분석", name: "자재비", value: totals.materialCost, type: "금액" },
     { group: "비용분석", name: "장비대", value: totals.equipmentCost, type: "금액" },
     { group: "비용분석", name: "자재비교이익", value: totals.comparisonProfit, type: "금액" }
   ];
+}
+
+function isSnapshotDate(value) {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
 }
 
 async function restoreFromGoogleSheet(options = {}) {
@@ -4148,17 +4362,7 @@ async function restoreFromGoogleSheet(options = {}) {
       state.projects = mergeProjects(stateData.projects, state.projects);
     }
 
-    if (Array.isArray(stateData.extraSummaryItems) && !pendingShared) {
-      state.extraSummaryItems = [
-        ...state.extraSummaryItems.filter((item) => (item.project || "제천2덕동골") !== projectName),
-        ...stateData.extraSummaryItems.map((item) => ({
-          ...item,
-          id: item.id || cryptoId(),
-          project: projectName,
-          type: item.type || "spent"
-        }))
-      ];
-    }
+    reconcileExtraSummary(projectName, stateData);
 
     state.lastSync = new Date().toISOString();
     saveState();
@@ -4698,6 +4902,7 @@ function loadState() {
       extraSummaryItems: (parsed.extraSummaryItems || []).map((item) => ({ ...item, project: item.project || "제천2덕동골", type: item.type || "spent" })),
       deletedRecords: normalizeDeletedRecords(parsed.deletedRecords),
       pendingDeletes: Array.isArray(parsed.pendingDeletes) ? parsed.pendingDeletes : [],
+      pendingExtraChanges: Array.isArray(parsed.pendingExtraChanges) ? parsed.pendingExtraChanges : [],
       legacyDeleteProjects: parsed.legacyDeleteProjects || (parsed.pendingDeletes ? [] : uniqueValues(Object.values(normalizeDeletedRecords(parsed.deletedRecords)).flat().map((item) => item.project))),
       sheetEdits: parsed.sheetEdits || {},
       workForms: parsed.workForms || {},

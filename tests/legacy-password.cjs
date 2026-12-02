@@ -43,6 +43,8 @@ function doPost(payload){const auth=authorize_(payload);if(!auth.ok)return auth;
       payload.records.forEach(record => ss.work.set(record.id,record));
     }else if(payload.type==='deleteWorkEntries'){
       payload.records.forEach(record => ss.work.delete(record.id));
+    }else if(payload.type==='summarySnapshot'){
+      saveSummarySnapshot_(ss, project, payload.records);
     }
     ss.writes++;return {ok:true};
   }finally{lock.releaseLock()}
@@ -60,6 +62,7 @@ function app() {
   const context=vm.createContext({sha256_:hash,secureEqual_:(a,b)=>a===b,json_:v=>v,getSpreadsheet_:()=>sheet,
     readAppState_:()=>sheet.state||{},saveAppState_:(_,project,state)=>sheet.state=state,
     readWorkEntries_:()=>[...sheet.work.values()],readMaterialOrders_:()=>[...sheet.material.values()],
+    saveSummarySnapshot_:(_,project,rows)=>sheet.snapshot=rows,
     replaceProjectData_:(_,project,payload)=>sheet.state=payload.stateData,
     Date:class extends Date {static now(){return now}},
     UrlFetchApp:{fetch(url,options){
@@ -104,11 +107,26 @@ test("legacy preparer refuses unexpected or already patched sources",()=>{
 });
 
 test("legacy ordinary state sync preserves protected settings and full replacement cannot bypass record validation",()=>{
-  const b=app();b.sheet.state={config:{labor:['original']},projectSettings:{constructionStartDate:'2026-01-01'},projects:[],settingsRevision:3};
+  const b=app();b.sheet.state={config:{labor:['original']},projectSettings:{constructionStartDate:'2026-01-01'},projects:[],settingsRevision:3,extraSummaryItems:[{id:"original",amount:55}]};
   assert.equal(b.run(`doPost({type:'appState',accessKey:'${b.hash('original')}',stateData:{config:{labor:['hijacked']},projectSettings:{},projects:[],settingsRevision:999,extraSummaryItems:[1]}}).ok`),true);
   assert.equal(b.run(`doPost({type:'replaceProjectData',accessKey:'${b.hash('original')}',stateData:{extraSummaryItems:[2]}}).ok`),false);
-  assert.equal(b.sheet.state.config.labor[0],'original');assert.equal(b.sheet.state.settingsRevision,3);assert.equal(b.sheet.state.extraSummaryItems[0],1);
+  assert.equal(b.sheet.state.config.labor[0],'original');assert.equal(b.sheet.state.settingsRevision,3);assert.equal(b.sheet.state.extraSummaryItems[0].amount,55);
   assert.equal(b.run(`doGet({parameter:{action:'load',accessKey:'${b.hash('original')}'}}).settingsProtection`),true);
+});
+
+test("prepared legacy endpoint merges settlement changes per item and checks the base under its lock", () => {
+  const b = app();
+  const auth = {project:"QA 현장",accessKey:b.hash("original")};
+  const post = (...extraSummaryChanges) => b.run(`doPost(${JSON.stringify({...auth,type:"appState",extraSummaryChanges})})`);
+  const old = { name:"공용비", date:"2026-11-02", amount:5000 };
+  const item = { name:"운반비", date:"2026-11-03", amount:7000 };
+  assert.equal(b.run(`doGet({parameter:${JSON.stringify({...auth,action:"load"})}}).extraSummaryProtection`), true);
+  assert.equal(post({id:"old",before:null,value:old}).ok, true);
+  b.onLock(() => assert.equal(post({id:"other",before:null,value:item}).ok, true));
+  assert.equal(post({id:"old",before:old,value:{...old,date:"2026-11-04"}}).ok, true);
+  assert.equal(b.sheet.state.extraSummaryItems.length, 2);
+  assert.throws(() => post({id:"old",before:old,value:null}), /같은 정산 추가항목/);
+  assert.equal(b.sheet.state.extraSummaryItems[0].date, "2026-11-04");
 });
 
 test("prepared legacy endpoint checks the row version after acquiring its write lock", () => {
@@ -125,6 +143,23 @@ test("prepared legacy endpoint checks the row version after acquiring its write 
   assert.equal(post({type:"deleteWorkEntries",records:[{id:"a"}],expectedRecordVersions:[["a",version]]}).ok, false);
   assert.equal(load().workEntries[0].memo, "newer");
   assert.equal(load().workEntries[0].cost, 100);
+});
+
+test("prepared legacy summary writers ignore a previous client's filtered totals", () => {
+  const b = app();
+  b.advance(Date.parse("2026-12-02T12:00:00Z"));
+  const auth = {project:"QA 현장",accessKey:b.hash("original")};
+  const post = data => b.run(`doPost(${JSON.stringify({...auth,...data})})`);
+  b.sheet.work.set("older", {date:"2026-11-10",cost:900000,paymentStatus:"완납"});
+  b.sheet.work.set("newer", {date:"2026-12-02",cost:100000,paymentStatus:"외상"});
+  b.sheet.state = {extraSummaryItems:[{id:"cost",name:"폐기물 처리비",amount:55000}]};
+  b.onLock(() => b.sheet.material.set("third client", {date:"",orderAmount:20000,creditAmount:3000}));
+  assert.equal(post({type:"summarySnapshot",records:[{name:"총공사비",value:100000}]}).ok, true);
+  const values = Object.fromEntries(b.sheet.snapshot.map(row => [row.name,row.value]));
+  assert.equal(values["총공사비"], 1075000);
+  assert.equal(values["현지출액"], 972000);
+  assert.equal(values["외상"], 103000);
+  assert.equal(values["작업일"], "2일");
 });
 
 test("legacy mutations and state require a central admin session even for the Google owner",()=>{

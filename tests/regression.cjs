@@ -102,6 +102,59 @@ test("work days count distinct dates while elapsed days include the start", () =
   assert.equal(run('calculateOperationStats().periodWorkDays'), 1);
   assert.equal(run('elapsedDaysInclusive("2026-05-01","2026-05-01")'), 1);
 });
+
+test("old servers receive all-date snapshots from current Sheet records, independent of the browser's filter and cache", async () => {
+  const { run, context, plain } = app();
+  context.Date = class extends Date { static now() { return Date.parse("2026-12-01T15:01:00Z"); } };
+  run(`
+    elements.summaryStart.value="2026-12-01"; elements.summaryEnd.value="2026-12-31";
+    state.entries=[{project:"P",date:"2026-12-02",cost:100000}];
+    state.extraSummaryItems=[{project:"P",amount:99999,name:"미전송"}];
+    var backup = {
+      scriptVersion:REQUIRED_SCRIPT_VERSION,
+      workEntries:[{date:"2026-11-10",cost:"900,000원",paymentStatus:"완납"},{date:"2026-12-02",cost:100000}],
+      materialOrders:[{date:"",orderAmount:20000,creditAmount:3000}],
+      stateData:{extraSummaryItems:[{name:"정산 추가비용",amount:55000}]}
+    };
+    var posted = [];
+    loadSheetBackupJsonp=async()=>backup;
+    syncPayload=async(type,rows)=>{posted.push({type, rows});return true;};
+  `);
+  assert.equal(await run("syncSharedSummarySnapshot()"), true);
+  const snapshot = plain("posted[0]");
+  const rows = Object.fromEntries(snapshot.rows.map((row) => [row.name, row.value]));
+  assert.equal(snapshot.type, "summarySnapshot");
+  assert.equal(rows["총공사비"], 1075000);
+  assert.equal(rows["현지출액"], 972000);
+  assert.equal(rows["외상"], 103000);
+  assert.equal(rows["작업일"], "2일");
+  assert.equal(rows["공사 시작일"], "2026-11-10");
+  assert.equal(rows["경과일"], "23일");
+  assert.equal(rows["미전송"], undefined);
+  assert.equal(run("elements.summaryStart.value"), "2026-12-01");
+  run('delete backup.materialOrders');
+  assert.equal(await run("syncSharedSummarySnapshot()"), false);
+  assert.equal(run("posted.length"), 1);
+});
+
+test("acknowledged record retries refresh the shared summary even without pending app state", async () => {
+  const { run, plain } = app();
+  run(`
+    renderSyncState=renderLogs=renderMaterialTable=renderSummary=()=>{};
+    projectAccessKeys.set("P","test");
+    state.entries=[{project:"P",id:"pending",status:"failed"}];
+    var steps=[];
+    syncPayload=async type=>{steps.push(type);return true;};
+    updateRecordsSyncStatus=()=>{state.entries[0].status="sent";};
+    syncSharedSummarySnapshot=async()=>{steps.push("summarySnapshot");return true;};
+  `);
+  assert.equal(await run("retryPendingRecords()"), true);
+  assert.deepEqual(plain("steps"), ["workEntries", "summarySnapshot"]);
+  assert.equal(await run("retryPendingRecords()"), true);
+  assert.deepEqual(plain("steps"), ["workEntries", "summarySnapshot"]);
+  assert.equal(await run("syncCurrentProjectSnapshot()"), true);
+  assert.deepEqual(plain("steps"), ["workEntries", "summarySnapshot", "summarySnapshot"]);
+});
 test("editing only a memo preserves missing legacy fields and multiline content", () => {
   const { plain } = app();
   const row = plain('patchedRecord({id:"a",date:"",mainProcess:"",subProcess:"",costType:"",cost:0,memo:"이전",detailProcess:"첫줄\\n둘째줄"}, {memo:{before:"이전",value:"수정\\n메모"}}, "work")');
@@ -110,6 +163,34 @@ test("editing only a memo preserves missing legacy fields and multiline content"
   assert.equal(row.cost, 0);
   assert.equal(row.detailProcess, "첫줄\n둘째줄");
   assert.equal(row.memo, "수정\n메모");
+});
+test("work table editing validates changed process pairs and preserves historical pairs on unrelated edits", () => {
+  const { run, plain } = app();
+  run(`state.config.processes = [{name:"토목",subs:["굴착","검수"]},{name:"전기",subs:["배선","검수"]}];
+    const originalWorkProcess = {mainProcess:"토목",subProcess:"굴착",memo:"원본"};
+    const changeMainProcess = {mainProcess:{before:"토목",value:"전기"}};`);
+  assert.throws(() => run('patchedRecord(originalWorkProcess, changeMainProcess, "work")'), /등록된 부공정/);
+  assert.throws(() => run('patchedRecord(originalWorkProcess, {...changeMainProcess, subProcess:{before:"굴착",value:""}}, "work")'), /등록된 부공정/);
+  const valid = plain('patchedRecord(originalWorkProcess, {...changeMainProcess, subProcess:{before:"굴착",value:"배선"}}, "work")');
+  assert.deepEqual([valid.mainProcess, valid.subProcess], ["전기", "배선"]);
+  assert.equal(run('patchedRecord({...originalWorkProcess, subProcess:"검수"}, changeMainProcess, "work").subProcess'), "검수");
+  const legacy = plain('patchedRecord({...originalWorkProcess,mainProcess:"예전 공정"}, {memo:{before:"원본",value:"수정"}}, "work")');
+  assert.deepEqual([legacy.mainProcess, legacy.subProcess, legacy.memo], ["예전 공정", "굴착", "수정"]);
+});
+test("bulk process change rejects an incompatible target without altering any record", async () => {
+  const { run, context, plain } = app();
+  const alerts = [];
+  context.window.alert = message => alerts.push(message);
+  context.window.confirm = () => { throw new Error("an invalid batch must not be offered for confirmation"); };
+  run(`state.config.processes = [{name:"토목",subs:["굴착","검수"]},{name:"전기",subs:["배선","검수"]}];
+    state.entries = [{project:"P",id:"one",mainProcess:"토목",subProcess:"굴착"},{project:"P",id:"two",mainProcess:"토목",subProcess:"검수"}];
+    currentLogRows = state.entries;
+    elements.logBulkField = {value:"mainProcess",options:[{textContent:"주공정"}],selectedIndex:0};
+    elements.logBulkValue = {value:"전기"};`);
+  const baseline = plain("state.entries");
+  await run("applyLogBulkEdit()");
+  assert.deepEqual(plain("state.entries"), baseline);
+  assert.match(alerts[0], /표 수정모드/);
 });
 test("material memo-only edit does not demand correcting unrelated legacy fields", () => {
   const { run } = app();

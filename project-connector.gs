@@ -137,7 +137,7 @@ function doGet(e) {
     if (params.action !== "load") throw new Error("지원하지 않는 요청입니다.");
     const project = authorize_(params);
     const ss = SpreadsheetApp.openById(project.spreadsheetId);
-    return json_({ ok: true, scriptVersion: COMPATIBLE_VERSION, settingsProtection: true, recordWriteProtection: RECORD_WRITE_PROTECTION, project: project.name,
+    return json_({ ok: true, scriptVersion: COMPATIBLE_VERSION, settingsProtection: true, recordWriteProtection: RECORD_WRITE_PROTECTION, extraSummaryProtection: true, project: project.name,
       workEntries: versionedRecords_("workEntries", readRecords_(ss.getSheetByName("업무현황"), WORK_FIELDS, project.name)),
       materialOrders: versionedRecords_("materialOrders", readRecords_(ss.getSheetByName("자재현황"), MATERIAL_FIELDS, project.name)),
       stateData: readState_(ss, project.name), summarySnapshot: [] }, params.callback);
@@ -190,10 +190,14 @@ function doPost(e) {
     const ss = SpreadsheetApp.openById(project.spreadsheetId);
     const records = Array.isArray(input.records) ? input.records : [];
     if (records.length > 5000) throw new Error("한 번에 5000건 이하로 저장해주세요.");
-    if (input.type === "appState") saveState_(ss, project.name, mergeProtectedSettings_(readState_(ss, project.name), input.stateData || {}, input, requireAdministrator_));
+    if (input.type === "appState") saveState_(ss, project.name, mergeSharedAppState_(readState_(ss, project.name), input.stateData || {}, input, requireAdministrator_, project.name));
     else if (input.type === "summarySnapshot") {
       const sheet = ss.getSheetByName("최종현황");
-      const rows = records.map((r) => [cell_(project.name), cell_(r.group), cell_(r.name), cell_(r.value), cell_(r.type), new Date().toISOString()]);
+      const work = readRecords_(ss.getSheetByName("업무현황"), WORK_FIELDS, project.name);
+      const materials = readRecords_(ss.getSheetByName("자재현황"), MATERIAL_FIELDS, project.name);
+      const snapshot = buildSettlementSnapshot_(work, materials, readState_(ss, project.name));
+      const savedAt = new Date().toISOString();
+      const rows = snapshot.map((r) => [cell_(project.name), cell_(r.group), cell_(r.name), cell_(r.value), cell_(r.type), savedAt]);
       replaceBody_(sheet, rows, 6);
     } else {
       const work = input.type === "workEntries" || input.type === "deleteWorkEntries";

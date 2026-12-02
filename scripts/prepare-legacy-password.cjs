@@ -2,12 +2,13 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 function prepare(source, root = path.join(__dirname, "..")) {
-  if (!source.includes('const SCRIPT_VERSION = "secure-sync-2026-06-12"') || source.includes("function checkRecordWrite_")) throw new Error("Unexpected legacy source; inspect before updating.");
+  if (!source.includes('const SCRIPT_VERSION = "secure-sync-2026-06-12"') || source.includes("extraSummaryProtection: true,")) throw new Error("Unexpected legacy source; inspect before updating.");
   const replaceOnce = (before, after) => {
     if (source.split(before).length !== 2) throw new Error("Expected exactly one matching handler: " + before.slice(0, 60));
     source = source.replace(before, after);
   };
   const adminPrepared = source.includes("function passwordManagerPage_");
+  const recordsPrepared = source.includes("function checkRecordWrite_");
   if (!adminPrepared) {
     replaceOnce("  const auth = authorize_(params);", '  if (params.action === "manage") return passwordManagerPage_(params.project);\n  const auth = authorize_(params);');
     replaceOnce("      scriptVersion: SCRIPT_VERSION,\n      project,", "      scriptVersion: SCRIPT_VERSION,\n      settingsProtection: true,\n      project,");
@@ -19,16 +20,25 @@ function prepare(source, root = path.join(__dirname, "..")) {
     replaceOnce('      saveAppState_(ss, project, payload.stateData || {});', '      saveAppState_(ss, project, mergeProtectedSettings_(readAppState_(ss, project), payload.stateData || {}, payload, requirePasswordAdministrator_));');
     for (const file of ["legacy-password-admin.gs", "password-throttle.gs", "admin-bridge.gs", "settings-guard.gs"]) source += "\n" + fs.readFileSync(path.join(root, file), "utf8");
   }
-  replaceOnce("      settingsProtection: true,\n      project,", "      settingsProtection: true,\n      recordWriteProtection: RECORD_WRITE_PROTECTION,\n      project,");
+  replaceOnce("      settingsProtection: true,\n", "      settingsProtection: true,\n      extraSummaryProtection: true,\n");
+  replaceOnce('      saveAppState_(ss, project, mergeProtectedSettings_(readAppState_(ss, project), payload.stateData || {}, payload, requirePasswordAdministrator_));',
+    '      saveAppState_(ss, project, mergeSharedAppState_(readAppState_(ss, project), payload.stateData || {}, payload, requirePasswordAdministrator_, project));');
+  if (!source.includes("function mergeSharedAppState_")) {
+    const settings = fs.readFileSync(path.join(root, "settings-guard.gs"), "utf8");
+    source += "\n" + settings.slice(settings.indexOf("function extraSummaryValue_"));
+  }
+  if (!recordsPrepared) replaceOnce("      extraSummaryProtection: true,\n      project,", "      extraSummaryProtection: true,\n      recordWriteProtection: RECORD_WRITE_PROTECTION,\n      project,");
   const readers = ["workEntries", "materialOrders"].map(field => {
-    const expression = new RegExp("\\b" + field + ": ([\\w$]+)\\(ss, project\\),");
+    const expression = recordsPrepared
+      ? new RegExp("\\b" + field + ': versionedRecords_\\("' + field + '", ([\\w$]+)\\(ss, project\\)\\),')
+      : new RegExp("\\b" + field + ": ([\\w$]+)\\(ss, project\\),");
     const reader = source.match(expression)?.[1];
     if (!reader) throw new Error("Expected one secure-sync reader for " + field);
-    replaceOnce(field + ": " + reader + "(ss, project),", field + ': versionedRecords_("' + field + '", ' + reader + "(ss, project)),");
+    if (!recordsPrepared) replaceOnce(field + ": " + reader + "(ss, project),", field + ': versionedRecords_("' + field + '", ' + reader + "(ss, project)),");
     return reader;
   });
   const locked = "    const currentAuth = authorize_(payload);\n    if (!currentAuth.ok) return json_(currentAuth);\n    const ss = getSpreadsheet_();";
-  replaceOnce(locked, locked + `
+  if (!recordsPrepared) replaceOnce(locked, locked + `
     const workWrite = payload.type === "workEntries" || payload.type === "deleteWorkEntries";
     const materialWrite = payload.type === "materialOrders" || payload.type === "deleteMaterialOrders";
     if (workWrite || materialWrite) {
@@ -43,8 +53,13 @@ function prepare(source, root = path.join(__dirname, "..")) {
   const legacyReplace = adminPrepared
     ? '      const protectedState = mergeProtectedSettings_(readAppState_(ss, project), payload.stateData || {}, payload, requirePasswordAdministrator_);\n      replaceProjectData_(ss, project, { ...payload, stateData: protectedState });'
     : '      replaceProjectData_(ss, project, payload);';
-  replaceOnce(legacyReplace, '      return json_({ ok: false, message: "업무일지 화면을 새로고침한 뒤 미전송 기록을 다시 저장해주세요." });');
-  source += "\n" + fs.readFileSync(path.join(root, "record-write-guard.gs"), "utf8");
+  if (!recordsPrepared) replaceOnce(legacyReplace, '      return json_({ ok: false, message: "업무일지 화면을 새로고침한 뒤 미전송 기록을 다시 저장해주세요." });');
+  const snapshotWrite = source.match(/\bsaveSummarySnapshot_\(\s*ss\s*,\s*project\s*,\s*[^;\n]+\);/)?.[0];
+  if (!snapshotWrite) throw new Error("Expected one secure-sync summary writer");
+  replaceOnce(snapshotWrite,
+    `saveSummarySnapshot_(ss, project, buildSettlementSnapshot_(${readers[0]}(ss, project), ${readers[1]}(ss, project), readAppState_(ss, project)));`);
+  if (!recordsPrepared) source += "\n" + fs.readFileSync(path.join(root, "record-write-guard.gs"), "utf8");
+  source += "\n" + fs.readFileSync(path.join(root, "settlement-snapshot.gs"), "utf8");
   new vm.Script(source);
   return source;
 }
