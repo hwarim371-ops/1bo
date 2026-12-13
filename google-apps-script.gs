@@ -1,4 +1,5 @@
-const SPREADSHEET_ID = "1Sz3iPbehkbM_Ows1tQ8WXC8XSb8WWSVC6PbzG0xmk1A";
+// 과거 시트 형식 참조용입니다. 웹 앱으로 배포하지 마세요.
+// 현재 자동 연결 서버와 기존 현장별 서버의 적용 절차는 AUTO_PROJECTS.md를 참고하세요.
 const WORK_HEADERS = ["", "날짜", "주공정", "부공정", "세부공정", "장비", "인부", "투입공수", "비용 구분", "비용", "결제여부", "비고"];
 const MATERIAL_HEADERS = ["", "날짜", "공정", "제품", "업체명", "지역", "발주 금액", "최저가", "최고가", "비고", "외상금액"];
 const SUMMARY_HEADERS = ["프로젝트", "그룹", "항목", "값", "구분", "저장일"];
@@ -12,7 +13,7 @@ function setupSheets() {
   getOrCreateSheet_(ss, "앱저장소", APP_STATE_HEADERS);
 }
 
-function doGet(e) {
+function archivedGet_(e) {
   const params = e && e.parameter ? e.parameter : {};
   const ss = getSpreadsheet_(params);
   const project = params.project || "제천2덕동골";
@@ -27,7 +28,7 @@ function doGet(e) {
   return jsonp_(payload, params.callback);
 }
 
-function doPost(e) {
+function archivedPost_(e) {
   const payload = parsePayload_(e);
   const ss = getSpreadsheet_(payload);
   const lock = LockService.getScriptLock();
@@ -62,14 +63,8 @@ function doPost(e) {
   }
 }
 
-function getSpreadsheet_(payload) {
-  if (payload.spreadsheetId) {
-    return SpreadsheetApp.openById(payload.spreadsheetId);
-  }
-  if (SPREADSHEET_ID) {
-    return SpreadsheetApp.openById(SPREADSHEET_ID);
-  }
-  return SpreadsheetApp.getActiveSpreadsheet();
+function getSpreadsheet_() {
+  throw new Error("구형 예제는 시트에 연결할 수 없습니다. AUTO_PROJECTS.md에서 운영 서버를 확인하세요.");
 }
 
 function parsePayload_(e) {
