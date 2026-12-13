@@ -117,6 +117,8 @@ function cacheElements() {
     accessProjectSelect: document.querySelector("#accessProjectSelect"),
     accessPassword: document.querySelector("#accessPassword"),
     accessError: document.querySelector("#accessError"),
+    sheetAccessHelp: document.querySelector("#sheetAccessHelp"),
+    sheetAccessTarget: document.querySelector("#sheetAccessTarget"),
     accessSubmitButton: document.querySelector("#accessSubmitButton"),
     connectionCheckButton: document.querySelector("#connectionCheckButton"),
     connectionStatus: document.querySelector("#connectionStatus"),
@@ -580,7 +582,7 @@ async function handleProjectAccess(event) {
   } catch (error) {
     projectAccessKeys.delete(projectName);
     hideSyncOverlay();
-    setAccessError(error.message || "비밀번호 확인 또는 동기화에 실패했습니다.");
+    setAccessError(error.message || "비밀번호 확인 또는 동기화에 실패했습니다.", error);
   } finally {
     elements.accessSubmitButton.disabled = false;
     elements.accessProjectSelect.disabled = false;
@@ -607,7 +609,8 @@ function projectConnectionMessage(projectName, endpoint, results) {
   if (fixed) messages.push("앱에 지정된 기존 현장 주소를 사용합니다. 목록 서버와 주소가 달라도 오래된 연결이라는 뜻은 아닙니다.");
   if (results.projects.status === "fulfilled") {
     const listed = results.projects.value.find((project) => project.name === projectName);
-    if (!listed) messages.push("현재 공개 목록에 이 현장이 없습니다. 기존 수동 현장은 목록에 없을 수 있습니다. 관리자에게 현장 등록 상태를 확인해주세요.");
+    if (!listed && fixed) messages.push("이 현장은 별도 서버를 사용합니다. 목록 점검으로는 해당 서버의 문서 권한을 확인할 수 없습니다.");
+    else if (!listed) messages.push("현재 공개 목록에 이 현장이 없습니다. 기존 수동 현장은 목록에 없을 수 있습니다. 관리자에게 현장 등록 상태를 확인해주세요.");
     else if (endpoint === listed.syncEndpoint) messages.push("선택 현장 주소가 현재 공개 목록의 연결 주소와 같습니다.");
     else if (!fixed && endpoint) messages.push("이 기기의 현장 주소가 현재 공개 목록의 주소와 다릅니다. 오래된 연결일 수 있지만 이름만으로 같은 현장인지 확인할 수 없습니다. 관리자에게 기존 시트와 연결 주소 확인을 요청해주세요.");
   } else messages.push("공개 목록을 받지 못해 저장된 주소와 비교하지 못했습니다. 네트워크를 확인하고 외부 브라우저에서도 점검해주세요.");
@@ -645,9 +648,32 @@ async function checkProjectConnection() {
   }
 }
 
-function setAccessError(message) {
+function setAccessError(message, error) {
   elements.accessError.textContent = message;
   elements.accessError.classList.toggle("hidden", !message);
+  if (!elements.sheetAccessHelp) return;
+  const sheetError = error?.code === "SHEET_ACCESS_DENIED";
+  elements.sheetAccessHelp.open = false;
+  elements.sheetAccessHelp.classList.toggle("hidden", !sheetError);
+  elements.sheetAccessTarget.textContent = sheetError ? error.ownerHelp : "";
+}
+
+function sheetLoadFailure(payload, projectName, endpoint) {
+  const detail = typeof payload?.message === "string" ? payload.message : "";
+  const documentDenied = /(?:문서|스프레드시트|시트)(?:를|에|에 대한|에 액세스할)?\s*(?:액세스할|접근할|열|읽을)?\s*권한이\s*없|you do not have permission to access (?:the )?(?:requested )?(?:document|spreadsheet)/i;
+  if (payload?.code === "SHEET_ACCESS_DENIED" || documentDenied.test(detail)) {
+    const fixed = defaultProjects.some(p => p.name === projectName && p.syncEndpoint === endpoint && endpoint);
+    const central = endpoint && endpoint === appConfig.projectDirectoryEndpoint;
+    const ownerHelp = fixed
+      ? "Apps Script에서 ‘" + projectName + "’ 전용 프로젝트를 열어 주세요. 함수 목록에 inspectConnectedData가 있으면 실행해 권한 요청과 실행 결과를 확인하세요."
+      : central
+        ? "Apps Script에서 ‘화림 업무일지 - 프로젝트 자동 연결’을 열고 해당 현장의 원본 시트 연결을 확인하세요."
+        : "이 현장의 Google Apps Script 프로젝트와 원본 시트 연결을 확인하세요.";
+    return Object.assign(new Error(projectName + " 서버가 Google 문서에 접근하지 못했습니다. 현장 관리자에게 시트 권한 확인을 요청한 뒤 다시 접속해 주세요."), {
+      code: "SHEET_ACCESS_DENIED", ownerHelp
+    });
+  }
+  return new Error(detail || (payload?.code === "UNAUTHORIZED" ? "프로젝트 비밀번호가 올바르지 않습니다." : "동기화에 실패했습니다."));
 }
 
 async function hashPassword(value) {
@@ -4434,7 +4460,7 @@ function loadSheetBackupJsonp(accessKey = getAccessKey()) {
           return cleanup(reject, new Error("현장 연결이 다르거나 중복된 기록이 있어 동기화를 중지했습니다. 현장과 원본 시트를 확인해주세요."));
         }
         cleanup(resolve, payload);
-      } else cleanup(reject, new Error(payload?.message || (payload?.code === "UNAUTHORIZED" ? "프로젝트 비밀번호가 올바르지 않습니다." : "동기화에 실패했습니다.")));
+      } else cleanup(reject, sheetLoadFailure(payload, projectName, endpoint));
     };
 
     script.onerror = () => cleanup(reject, connectionError("LOAD_FAILED", "서버 응답을 불러오지 못했습니다. 네트워크·브라우저 또는 연결 주소 확인이 필요합니다. 이 오류만으로 비밀번호가 틀렸다고 판단할 수 없습니다."));

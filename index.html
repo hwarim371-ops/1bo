@@ -31,6 +31,12 @@
         <input id="accessPassword" type="password" autocomplete="current-password" required>
       </label>
       <p class="access-error hidden" id="accessError" role="alert"></p>
+      <details class="access-help hidden" id="sheetAccessHelp">
+        <summary>관리자용 · 문서 접근 권한 확인</summary>
+        <p class="settings-help" id="sheetAccessTarget"></p>
+        <p class="settings-help">기존 배포의 실행 계정이 원본 시트를 열 수 있는지 확인하세요. 비밀번호와 공유 범위는 그대로 두세요.</p>
+        <a href="https://script.google.com/home/my" target="_blank" rel="noopener noreferrer" class="secondary-btn">Apps Script 내 프로젝트 열기</a>
+      </details>
       <button class="primary-btn access-submit" id="accessSubmitButton" type="submit">비밀번호 확인 후 접속</button>
       <details class="access-help"><summary>접속 도움말 · 관리자 메뉴</summary>
       <div class="project-connect-actions">
@@ -692,6 +698,6 @@
   <script src="project-directory.js?v=20261016-connection-check"></script>
   <script src="sheet-data.js"></script>
   <script src="field-ui.js?v=20261025-small-list-text"></script>
-  <script src="app.js?v=20261213-project-scope"></script>
+  <script src="app.js?v=20261213-sheet-access"></script>
 </body>
 </html>

@@ -400,3 +400,60 @@ test("sheet reads reject a foreign project, duplicate IDs or a changed destinati
   b.respond(b.scripts[0],{ok:true,workEntries:[]});
   await assert.rejects(loaded,/현장/);
 });
+
+test("a document denial points to the selected field server and preserves pending work", async () => {
+  const b = app();
+  b.run('state.activeProject = "화순"');
+  const before = b.snapshot();
+  const pending = b.run('loadSheetBackupJsonp("")');
+  assert.equal(b.scripts.length, 1);
+  assert.ok(b.scripts[0].src.startsWith(fixed + "?"));
+  b.respond(b.scripts[0], {ok:false, message:"요청한 문서를 액세스할 권한이 없습니다. (private-detail)"});
+  await assert.rejects(pending, error => {
+    assert.equal(error.code, "SHEET_ACCESS_DENIED");
+    assert.match(error.message, /화순.*Google 문서/);
+    assert.doesNotMatch(error.message, /private-detail|비밀번호|목록 서버/);
+    assert.match(error.ownerHelp, /화순.*inspectConnectedData/);
+    assert.doesNotMatch(error.ownerHelp, /프로젝트 자동 연결/);
+    return true;
+  });
+  assert.deepEqual(b.snapshot(),before);
+  assert.deepEqual(b.forbidden,[]);
+  assert.equal(b.scripts.length, 1);
+});
+
+test("general directory health cannot confirm a separate field server's sheet access", async () => {
+  const b = app();
+  b.run(directorySource);
+  b.run('elements.accessProjectSelect.value = "화순"');
+  const check = b.run("checkProjectConnection()");
+  b.respond(b.scripts[0], {ok:true,configured:true});
+  b.respond(b.scripts[1], {ok:true,projects:[]});
+  await check;
+  const message = b.run("elements.connectionStatus.textContent");
+  assert.match(message, /별도 서버.*문서 권한을 확인할 수 없습니다/);
+  assert.doesNotMatch(message, /현장 등록 상태/);
+  assert.deepEqual(b.forbidden,[]);
+});
+
+test("permission advice distinguishes centrally managed sheets and resets on the next access attempt", () => {
+  const b = app(central);
+  b.run(`
+    const toggle = function(name, hidden) {this.hidden = hidden;};
+    elements.accessError = {classList:{toggle}};
+    elements.sheetAccessHelp = {classList:{toggle}, open:false};
+    elements.sheetAccessTarget = {};
+    const accessFailure = sheetLoadFailure({message:"You do not have permission to access the requested document."}, "양평", getSyncEndpoint());
+    setAccessError(accessFailure.message, accessFailure);
+  `);
+  assert.match(b.run("elements.sheetAccessTarget.textContent"), /프로젝트 자동 연결/);
+  assert.equal(b.run("elements.sheetAccessHelp.classList.hidden"),false);
+  b.run('elements.sheetAccessHelp.open = true; setAccessError("")');
+  assert.equal(b.run("elements.sheetAccessHelp.open"),false);
+  assert.equal(b.run("elements.sheetAccessTarget.textContent"),"");
+  assert.equal(b.run("elements.sheetAccessHelp.classList.hidden"),true);
+  assert.equal(b.run('sheetLoadFailure({code:"UNAUTHORIZED"},"화순",getSyncEndpoint()).message'),"프로젝트 비밀번호가 올바르지 않습니다.");
+  assert.equal(b.run('sheetLoadFailure({message:"관리자 메뉴 접근 권한이 없습니다."},"화순",getSyncEndpoint()).code'),undefined);
+  assert.equal(b.run('sheetLoadFailure({message:"요청한 문서에 액세스할 권한이 없습니다."},"화순",getSyncEndpoint()).code'),"SHEET_ACCESS_DENIED");
+  assert.deepEqual(b.forbidden,[]);
+});
