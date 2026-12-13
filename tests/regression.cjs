@@ -457,3 +457,110 @@ test("legacy endpoints retry verified deletes and never resend a changed row", a
   assert.deepEqual(plain("posts"),[["deleteWorkEntries",[{id:"w"}],{}]]);
   assert.deepEqual(plain("state.pendingDeletes.map(item=>[item.id,item.status])"),[["m","conflict"]]);
 });
+
+test("bulk edits only change and submit rows in the active project when record ids repeat", async () => {
+  const { run, plain } = app();
+  run(`
+    state.entries = [{project:"Q", id:"same", memo:"Q-work"}, {project:"P", id:"same", memo:"P-work"}];
+    state.materialOrders = [{project:"Q", id:"same", memo:"Q-order"}, {project:"P", id:"same", memo:"P-order"}];
+    currentLogRows=projectEntries(); currentMaterialRows=projectMaterialOrders();
+    elements.logBulkField=elements.materialBulkField={value:"memo"};
+    elements.logBulkValue={value:"work updated"}; elements.materialBulkValue={value:"order updated"};
+    var submitted=[];
+    renderAll=()=>{};
+    syncWorkRowsWithOverlay=syncMaterialRowsWithOverlay=async rows=>submitted.push(...rows);
+  `);
+  await run("applyLogBulkEdit()");
+  await run("applyMaterialBulkEdit()");
+  assert.deepEqual(plain("submitted.map(r=>[r.project,r.memo])"), [["P","work updated"],["P","order updated"]]);
+  assert.deepEqual(plain("loadState().entries.map(r=>[r.project,r.memo])"), [["Q","Q-work"],["P","work updated"]]);
+  assert.deepEqual(plain("loadState().materialOrders.map(r=>[r.project,r.memo])"), [["Q","Q-order"],["P","order updated"]]);
+});
+
+test("contract distribution, cancellation and selection stay within the active project", async () => {
+  const { run, plain } = app();
+  run(`
+    renderAll=()=>{};
+    state.entries=[{project:"Q",id:"same",labor:"B",cost:90000},{project:"P",id:"same",labor:"A",cost:10000}];
+    elements.contractTotalAmount={value:"30000"}; selectedContractEntryIds.add("same");
+  `);
+  await run("applyContractDistribution()");
+  assert.deepEqual(plain("state.entries.map(r=>[r.project,r.cost])"), [["Q",90000],["P",30000]]);
+  await run("cancelContractDistribution()");
+  assert.deepEqual(plain("state.entries.map(r=>[r.project,r.cost])"), [["Q",90000],["P",10000]]);
+  run('activateProject("Q")');
+  assert.equal(run('contractSelectedEntries().length'), 0);
+});
+
+test("a new labor row split from an unsent equipment edit does not inherit the old write guard", async () => {
+  const { run, plain } = app();
+  run(`
+    renderAll=()=>{}; window.prompt=(_,v)=>v || "30000";
+    state.entries=[{project:"Q",id:"same",equipment:"Q",cost:150000},
+      {project:"P",id:"same",equipment:"P",cost:100000,_recordVersion:"a".repeat(64),
+       _syncBase:"base",_syncBaseVersion:"a".repeat(64),sourceRow:10,status:"failed"}];
+  `);
+  await run('splitEquipmentCost("same")');
+  assert.deepEqual(plain("state.entries.map(r=>[r.project,r.cost])"), [["Q",150000],["P",70000],["P",30000]]);
+  assert.equal(run("projectEntries()[0]._syncBase"),"base");
+  assert.equal(run("matchesRecordBase(undefined,projectEntries()[1],workSyncKey)"),true);
+  assert.equal(run("projectEntries()[1]._recordVersion"), undefined);
+  assert.ok(!run("projectEntries()[1].sourceRow"));
+});
+
+test("metrics and CSV exclude other projects' unsent entries, drafts and orders", () => {
+  const { run, plain } = app();
+  run(`
+    state.entries=[{project:"Q",status:"failed",memo:"other"},{project:"P",status:"failed",memo:"work"}];
+    state.draft=[{project:"Q"},{project:"P"}];
+    state.materialOrders=[{project:"Q",date:isoToday,memo:"other"},{project:"P",date:isoToday,memo:"material"}];
+    var metrics, csv;
+    setMetrics=(...args)=>metrics=args; downloadCsv=rows=>csv=rows; renderMetrics(); exportCsv();
+  `);
+  assert.equal(run("metrics[7]"), "2건");
+  assert.deepEqual(plain("csv.slice(1).map(row=>row[10])"),["work"]);
+  run('state.activeView="materials"; renderMetrics(); exportCsv()');
+  assert.equal(run("metrics[1]"), "1건");
+  assert.deepEqual(plain("csv.slice(1).map(row=>row[8])"),["material"]);
+});
+
+test("mixed project or duplicate-id uploads are refused before reaching the server", async () => {
+  const { run } = app();
+  run(`
+    state.projects[0].syncEndpoint="https://example.invalid"; projectAccessKeys.set("P","test");
+    var reads=0; loadSheetBackupJsonp=async()=>{reads++;throw Error("should not load")};
+  `);
+  for (const type of ["workEntries", "materialOrders"]) {
+    assert.equal(await run('syncPayload("'+type+'", [{id:"row",project:"Q"}])'), false);
+    assert.equal(await run('syncPayload("'+type+'", [{id:"row",project:"P"},{id:"row",project:"P"}])'), false);
+  }
+  assert.equal(run("reads"), 0);
+});
+
+test("removing a project cannot discard an unsent record or an unresolved draft", () => {
+  const {run} = app();
+  run(`ensureSettingsAdministrator=()=>true; renderAll=queueSettingsBackup=()=>{};
+    state.entries=[{project:"Q",id:"w",status:"failed"}]; removeProject("Q");`);
+  assert.equal(run("state.projects.length"), 2);
+  assert.equal(run("state.entries[0].id"), "w");
+  run('state.entries=[]; state.sheetEdits.Q={work:{w:{memo:{before:"",value:"pending"}}}}; removeProject("Q")');
+  assert.equal(run("state.projects.length"), 2);
+  run('delete state.sheetEdits.Q; removeProject("Q")');
+  assert.equal(run("state.projects.length"), 1);
+});
+
+test("a temporary shared backup outage keeps the retry queue and the authorized project intact", async () => {
+  const {run} = app();
+  run(`
+    state.projects[0].syncEndpoint="https://example.invalid";
+    projectAccessKeys.set("P","test");
+    state.pendingShared.P=buildSharedStatePayload(); saveState();
+    renderSyncState=renderLogs=renderMaterialTable=renderSummary=()=>{};
+    loadSheetBackupJsonp=async()=>{throw Error("network offline")};
+  `);
+  assert.equal(await run("retryPendingRecords()"), false);
+  assert.equal(run("loadState().pendingShared.P.project"), "P");
+  assert.equal(run("getAccessKey()"), "test");
+  assert.equal(run("retryingPending"), false);
+  assert.equal(run("sharedBackupTask"), null);
+});

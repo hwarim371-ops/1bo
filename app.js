@@ -1037,7 +1037,8 @@ async function commitWorkEntries() {
       window.alert("수정은 한 항목씩 가능합니다. 투입 수를 1개로 맞춰주세요.");
       return;
     }
-    const original = state.entries.find((entry) => entry.id === state.editingEntryId);
+    const original = projectEntries().find((entry) => entry.id === state.editingEntryId);
+    if (!original) return window.alert("현재 현장에서 수정할 업무를 찾지 못했습니다.");
     const updated = {
       ...entries[0],
       id: state.editingEntryId,
@@ -1045,7 +1046,7 @@ async function commitWorkEntries() {
       updatedAt: new Date().toISOString(),
       status: getSyncEndpoint() ? "sending" : "local"
     };
-    state.entries = state.entries.map((entry) => entry.id === state.editingEntryId ? updated : entry);
+    state.entries = state.entries.map((entry) => entry === original ? updated : entry);
     state.editingEntryId = "";
     saveState();
     renderAll();
@@ -1460,7 +1461,7 @@ function renderDrafts() {
 
   elements.draftList.querySelectorAll("[data-draft-delete]").forEach((button) => {
     button.addEventListener("click", () => {
-      state.draft = state.draft.filter((entry) => entry.id !== button.dataset.draftDelete);
+      state.draft = state.draft.filter((entry) => entry.project !== getActiveProjectName() || entry.id !== button.dataset.draftDelete);
       saveState();
       renderDrafts();
       renderMetrics();
@@ -1471,20 +1472,21 @@ function renderDrafts() {
 
 function renderMetrics() {
   if (["input", "logs"].includes(state.activeView)) {
-  const todayEntries = todayWorkEntries();
+    const todayEntries = todayWorkEntries();
     const labor = sum(todayEntries.filter((entry) => entry.labor).map((entry) => amountOf(entry.workAmount)));
     const equipment = todayEntries.filter((entry) => entry.equipment).length;
-    const pending = state.entries.filter((entry) => ["local", "failed"].includes(entry.status)).length + state.draft.length;
+    const pending = projectEntries().filter((entry) => ["local", "failed", "conflict"].includes(entry.status)).length
+      + state.draft.filter((entry) => entry.project === getActiveProjectName()).length;
     setMetrics("오늘 업무", `${todayEntries.length}건`, "투입 공수", labor.toFixed(1), "투입 장비", `${equipment}대`, "확인 필요", `${pending}건`);
     return;
   }
 
   if (["materialInput", "materials"].includes(state.activeView)) {
-    const todayMaterials = state.materialOrders.filter((order) => order.date === isoToday);
-  const projectMaterials = projectMaterialOrders();
-  const materialCost = sum(projectMaterials.map((order) => amountOf(order.orderAmount)));
-  const credit = sum(projectMaterials.map(materialCreditAmount));
-  const comparisonProfit = sum(projectMaterials.map(materialComparisonProfit));
+    const projectMaterials = projectMaterialOrders();
+    const todayMaterials = projectMaterials.filter((order) => order.date === isoToday);
+    const materialCost = sum(projectMaterials.map((order) => amountOf(order.orderAmount)));
+    const credit = sum(projectMaterials.map(materialCreditAmount));
+    const comparisonProfit = sum(projectMaterials.map(materialComparisonProfit));
     setMetrics("오늘 자재", `${todayMaterials.length}건`, "발주 금액", formatMoney(materialCost), "외상금액", formatMoney(credit), "비교 이익", formatMoney(comparisonProfit));
     return;
   }
@@ -1786,8 +1788,7 @@ async function applyContractDistribution() {
     distributed += dayTotal;
   });
 
-  const updatedMap = new Map(updatedEntries.map((entry) => [entry.id, entry]));
-  state.entries = state.entries.map((entry) => updatedMap.get(entry.id) || entry);
+  replaceProjectRows("entries", updatedEntries);
   saveState();
   renderAll();
 
@@ -1830,8 +1831,7 @@ async function cancelContractDistribution() {
     status: getSyncEndpoint() ? "sending" : "local"
   }));
 
-  const updatedMap = new Map(updatedEntries.map((entry) => [entry.id, entry]));
-  state.entries = state.entries.map((entry) => updatedMap.get(entry.id) || entry);
+  replaceProjectRows("entries", updatedEntries);
   saveState();
   renderAll();
 
@@ -2094,8 +2094,7 @@ async function saveSheetEdits(type) {
   const count = Object.values(edits).reduce((total, fields) => total + Object.keys(fields).length, 0);
   if (count && !window.confirm(changed.length + "개 행의 수정한 " + count + "개 칸만 저장할까요? 필터로 가려진 수정 내용도 포함됩니다.")) return;
   const key = type === "work" ? "entries" : "materialOrders";
-  const changedMap = new Map(changed.map((entry) => [entry.id, entry]));
-  state[key] = state[key].map((entry) => (entry.project === getActiveProjectName() && changedMap.get(entry.id)) || entry);
+  replaceProjectRows(key, changed);
   state.sheetEdits[getActiveProjectName()][type] = {};
   if (type === "work") logSheetEditMode = false;
   else materialSheetEditMode = false;
@@ -2116,7 +2115,7 @@ async function saveSheetEdits(type) {
 async function saveInlineEntry(row) {
   if (!row) return;
   const id = row.dataset.editingEntry;
-  const original = state.entries.find((entry) => entry.id === id);
+  const original = projectEntries().find((entry) => entry.id === id);
   if (!original) return;
   const value = (field) => row.querySelector(`[data-field='${field}']`)?.value || "";
   const updated = {
@@ -2145,7 +2144,7 @@ async function saveInlineEntry(row) {
     return;
   }
 
-  state.entries = state.entries.map((entry) => entry.id === id ? updated : entry);
+  state.entries = state.entries.map((entry) => entry === original ? updated : entry);
   state.editingEntryId = "";
   saveState();
   renderLogs();
@@ -2187,7 +2186,7 @@ function cancelLogSheetEditMode() {
 async function saveLogSheetEdits() { return saveSheetEdits("work"); }
 
 async function splitEquipmentCost(id) {
-  const original = state.entries.find((entry) => entry.id === id);
+  const original = projectEntries().find((entry) => entry.id === id);
   if (!original) return;
   if (!canSplitEquipmentEntry(original)) {
     window.alert("도급 처리된 행이거나 장비대 금액이 없는 행은 분할할 수 없습니다.");
@@ -2243,10 +2242,11 @@ async function splitEquipmentCost(id) {
     status
   };
 
-  // A split may use a one-off labor name without changing administrator-owned lists.
+  // This is an insert. Only the equipment row may use the original row's write guard.
+  for (const field of ["_recordVersion", "_syncBase", "_syncBaseVersion", "_remoteConflict", "sourceRow"]) delete laborEntry[field];
 
   const changedEntries = [equipmentEntry, laborEntry];
-  state.entries = state.entries.flatMap((entry) => entry.id === id ? changedEntries : [entry]);
+  state.entries = state.entries.flatMap((entry) => entry === original ? changedEntries : [entry]);
   saveState();
   renderAll();
 
@@ -2289,7 +2289,7 @@ async function applyLogBulkEdit() {
   const now = new Date().toISOString();
   const status = getSyncEndpoint() ? "sending" : "local";
   const targetIds = new Set(targets.map((entry) => entry.id));
-  const changedEntries = state.entries
+  const changedEntries = projectEntries()
     .filter((entry) => targetIds.has(entry.id))
     .map((entry) => ({
       ...entry,
@@ -2297,8 +2297,7 @@ async function applyLogBulkEdit() {
       updatedAt: now,
       status
     }));
-  const changedMap = new Map(changedEntries.map((entry) => [entry.id, entry]));
-  state.entries = state.entries.map((entry) => changedMap.get(entry.id) || entry);
+  replaceProjectRows("entries", changedEntries);
   elements.logBulkValue.value = "";
   saveState();
   renderAll();
@@ -2313,6 +2312,8 @@ async function commitMaterialOrder() {
   elements.materialSubmitButton.textContent = "저장 중";
   try {
   const editId = state.editingMaterialId;
+  const original = editId && projectMaterialOrders().find((item) => item.id === editId);
+  if (editId && !original) return window.alert("현재 현장에서 수정할 자재를 찾지 못했습니다.");
   const order = {
     id: editId || cryptoId(),
     project: getActiveProjectName(),
@@ -2327,7 +2328,7 @@ async function commitMaterialOrder() {
     memo: elements.materialMemo.value.trim(),
     creditAmount: numberOrBlank(elements.materialCreditAmount.value),
     status: getSyncEndpoint() ? "sending" : "local",
-    createdAt: state.materialOrders.find((item) => item.id === editId)?.createdAt || new Date().toISOString(),
+    createdAt: original?.createdAt || new Date().toISOString(),
     updatedAt: editId ? new Date().toISOString() : ""
   };
 
@@ -2339,7 +2340,7 @@ async function commitMaterialOrder() {
   }
 
   if (editId) {
-    state.materialOrders = state.materialOrders.map((item) => item.id === editId ? order : item);
+    state.materialOrders = state.materialOrders.map((item) => item === original ? order : item);
     state.editingMaterialId = "";
   } else {
     state.materialOrders.unshift(order);
@@ -2394,7 +2395,7 @@ function cancelMaterialEdit() {
 async function saveInlineMaterial(row) {
   if (!row) return;
   const id = row.dataset.editingMaterial;
-  const original = state.materialOrders.find((order) => order.id === id);
+  const original = projectMaterialOrders().find((order) => order.id === id);
   if (!original) return;
   const value = (field) => row.querySelector(`[data-field='${field}']`)?.value || "";
   const updated = {
@@ -2418,7 +2419,7 @@ async function saveInlineMaterial(row) {
     return;
   }
 
-  state.materialOrders = state.materialOrders.map((order) => order.id === id ? updated : order);
+  state.materialOrders = state.materialOrders.map((order) => order === original ? updated : order);
   state.editingMaterialId = "";
   saveState();
   renderMaterialTable();
@@ -2498,7 +2499,7 @@ async function applyMaterialBulkEdit() {
   const now = new Date().toISOString();
   const status = getSyncEndpoint() ? "sending" : "local";
   const targetIds = new Set(targets.map((order) => order.id));
-  const changedOrders = state.materialOrders
+  const changedOrders = projectMaterialOrders()
     .filter((order) => targetIds.has(order.id))
     .map((order) => ({
       ...order,
@@ -2506,8 +2507,7 @@ async function applyMaterialBulkEdit() {
       updatedAt: now,
       status
     }));
-  const changedMap = new Map(changedOrders.map((order) => [order.id, order]));
-  state.materialOrders = state.materialOrders.map((order) => changedMap.get(order.id) || order);
+  replaceProjectRows("materialOrders", changedOrders);
   elements.materialBulkValue.value = "";
   saveState();
   renderAll();
@@ -3331,6 +3331,10 @@ function projectPasswordUrl(project) {
 function activateProject(name) {
   if (state.activeProject === name) return;
   const previous = state.activeProject;
+  selectedContractEntryIds.clear();
+  if (elements.contractTotalAmount) elements.contractTotalAmount.value = "";
+  currentLogRows = [];
+  currentMaterialRows = [];
   state.projectConfigs ||= {};
   Object.defineProperty(state.projectConfigs, state.activeProject, { value: clone(state.config), writable: true, enumerable: true, configurable: true });
   const cached = Object.hasOwn(state.projectConfigs, name) ? state.projectConfigs[name] : sourceData.config;
@@ -3407,8 +3411,7 @@ function updateLaborSetting(oldName, name, rate, renameRecords) {
   const project = getActiveProjectName();
   const changed = renameRecords && oldName && oldName !== name
     ? state.entries.filter((row) => row.project === project && row.labor === oldName).map((row) => ({ ...row, labor: name, status: "local", updatedAt: new Date().toISOString() })) : [];
-  const byId = new Map(changed.map((row) => [row.id, row]));
-  state.entries = state.entries.map((row) => row.project === project ? byId.get(row.id) || row : row);
+  replaceProjectRows("entries", changed);
   state.config.labor = oldName ? state.config.labor.map((item) => item === oldName ? name : item) : [...state.config.labor, name];
   const rates = { ...state.config.laborRates };
   if (oldName) delete rates[oldName];
@@ -3508,6 +3511,16 @@ function addProject() {
 function removeProject(name) {
   if (!ensureSettingsAdministrator()) return;
   if (state.projects.length <= 1) return;
+  const edits = state.sheetEdits[name];
+  const unsent = [...state.entries, ...state.materialOrders].some(row => row.project === name
+    && ["local", "sending", "failed", "conflict"].includes(row.status));
+  if (unsent || state.draft.some(row => row.project === name) || state.workForms[name]
+    || Object.keys(edits?.work || {}).length || Object.keys(edits?.material || {}).length
+    || state.pendingDeletes.some(item => item.project === name) || pendingExtraChanges(name).length
+    || state.pendingShared[name] || state.pendingSettings[name]) {
+    window.alert("미전송 기록이나 임시 수정 내용이 남아 있습니다. 해당 현장에서 먼저 확인한 뒤 삭제해주세요.");
+    return;
+  }
   const confirmed = window.confirm(`${name} 프로젝트를 목록에서 삭제할까요? 구글시트 데이터는 삭제되지 않습니다.`);
   if (!confirmed) return;
   state.projects = state.projects.filter((project) => project.name !== name);
@@ -3886,8 +3899,7 @@ async function renameSettingItem(type, oldValue) {
     : [];
 
   if (changedEntries.length) {
-    const changedMap = new Map(changedEntries.map((entry) => [entry.id, entry]));
-    state.entries = state.entries.map((entry) => changedMap.get(entry.id) || entry);
+    replaceProjectRows("entries", changedEntries);
   }
 
   saveState();
@@ -3955,6 +3967,7 @@ async function syncPayload(type, records, extra = {}) {
   const recordType = type === "workEntries" ? "work" : type === "materialOrders" ? "material" : "";
   const field = recordType === "work" ? "entries" : "materialOrders";
   const key = recordType === "work" ? workSyncKey : materialContentKey;
+  if (recordType && !validProjectRows(records, projectName)) return false;
   let outgoing = records;
   let guarded = false;
   let expectedVersions;
@@ -3992,6 +4005,7 @@ async function syncPayload(type, records, extra = {}) {
         if (expectedVersions.some(([, version]) => version !== null && !validRecordVersion(version))) return false;
       }
     }
+    if (getActiveProjectName() !== projectName || getSyncEndpoint() !== endpoint) return false;
     await fetch(endpoint, {
       signal: AbortSignal.timeout(20000),
       method: "POST",
@@ -4088,7 +4102,13 @@ async function syncSharedBackup() {
         const pending = state.pendingShared[projectName];
         const { extraSummaryItems, config, projectSettings, projects, ...stateData } = pending;
         let request = stateData;
-        const backup = await loadSheetBackupJsonp();
+        let backup;
+        try {
+          backup = await loadSheetBackupJsonp();
+        } catch {
+          // A connection loss after login must not discard the session or its retry queue.
+          return false;
+        }
         if (backup.scriptVersion !== REQUIRED_SCRIPT_VERSION) return false;
         if (backup.settingsProtection !== true) request = { ...backup.stateData, ...stateData };
         reconcileExtraSummary(projectName, backup.stateData);
@@ -4407,8 +4427,14 @@ function loadSheetBackupJsonp(accessKey = getAccessKey()) {
     }
 
     window[callbackName] = (payload) => {
-      if (payload && payload.ok) cleanup(resolve, payload);
-      else cleanup(reject, new Error(payload?.message || (payload?.code === "UNAUTHORIZED" ? "프로젝트 비밀번호가 올바르지 않습니다." : "동기화에 실패했습니다.")));
+      if (payload && payload.ok) {
+        if (getActiveProjectName() !== projectName || getSyncEndpoint() !== endpoint
+          || (payload.project && payload.project !== projectName)
+          || [payload.workEntries, payload.materialOrders].some(rows => Array.isArray(rows) && !validProjectRows(rows, projectName))) {
+          return cleanup(reject, new Error("현장 연결이 다르거나 중복된 기록이 있어 동기화를 중지했습니다. 현장과 원본 시트를 확인해주세요."));
+        }
+        cleanup(resolve, payload);
+      } else cleanup(reject, new Error(payload?.message || (payload?.code === "UNAUTHORIZED" ? "프로젝트 비밀번호가 올바르지 않습니다." : "동기화에 실패했습니다.")));
     };
 
     script.onerror = () => cleanup(reject, connectionError("LOAD_FAILED", "서버 응답을 불러오지 못했습니다. 네트워크·브라우저 또는 연결 주소 확인이 필요합니다. 이 오류만으로 비밀번호가 틀렸다고 판단할 수 없습니다."));
@@ -4432,7 +4458,7 @@ function estimateCost(entry) {
 function exportCsv() {
   if (["materialInput", "materials"].includes(state.activeView)) {
     const headers = ["날짜", "공정", "제품", "업체명", "지역", "발주 금액", "최저가", "최고가", "비고", "외상금액"];
-    const rows = state.materialOrders.map((order) => [
+    const rows = projectMaterialOrders().map((order) => [
       order.date,
       order.process,
       order.product,
@@ -4449,7 +4475,7 @@ function exportCsv() {
   }
 
   const headers = ["날짜", "주공정", "부공정", "세부공정", "장비", "인부", "투입공수", "비용 구분", "비용", "결제여부", "비고", "도급", "도급총액"];
-  const rows = state.entries.map((entry) => [
+  const rows = projectEntries().map((entry) => [
     entry.date,
     entry.mainProcess,
     entry.subProcess,
@@ -4509,6 +4535,26 @@ function getActiveProject() {
 
 function getSyncEndpoint() {
   return getActiveProject().syncEndpoint || (getActiveProjectName() === "제천2덕동골" ? state.syncEndpoint : "") || "";
+}
+
+// IDs belong to a single sheet. Imported records may share IDs across projects.
+function replaceProjectRows(field, changes) {
+  const project = getActiveProjectName();
+  const byId = new Map(changes.map(row => [row.id, row]));
+  state[field] = state[field].map(row => (row.project || "제천2덕동골") === project ? byId.get(row.id) || row : row);
+}
+
+function validProjectRows(rows, project) {
+  const ids = new Set();
+  for (const row of rows) {
+    // Legacy read responses may omit the project or ID.
+    if (!row || typeof row !== "object" || (row.project && row.project !== project)) return false;
+    if (!row.id) continue;
+    const id = String(row.id);
+    if (ids.has(id)) return false;
+    ids.add(id);
+  }
+  return true;
 }
 
 function projectEntries() {

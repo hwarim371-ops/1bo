@@ -380,3 +380,23 @@ test("load accepts one successful payload and preserves unauthorized errors with
   await rejected;
   assert.deepEqual(b.forbidden, []);
 });
+
+test("sheet reads reject a foreign project, duplicate IDs or a changed destination without altering cached data", async () => {
+  for (const payload of [
+    {project:"Q",workEntries:[]},
+    {materialOrders:[{id:"a",project:"Q"}]},
+    {workEntries:[{id:"duplicate"},{id:"duplicate"}]}
+  ]) {
+    const b = app();
+    const before = b.snapshot();
+    const loaded = b.run('loadSheetBackupJsonp("")');
+    b.respond(b.scripts[0],{ok:true,...payload});
+    await assert.rejects(loaded,/현장|중복/);
+    assert.deepEqual(b.snapshot(),before);
+  }
+  const b = app();
+  const loaded = b.run('loadSheetBackupJsonp("")');
+  b.run('state.activeProject="Q"');
+  b.respond(b.scripts[0],{ok:true,workEntries:[]});
+  await assert.rejects(loaded,/현장/);
+});

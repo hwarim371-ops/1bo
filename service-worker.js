@@ -2,7 +2,7 @@
 
 const scope = self.registration.scope;
 const cachePrefix = `hwarim-journal-shell:${scope}:`;
-const cacheName = cachePrefix + "v2";
+const cacheName = cachePrefix + "v3";
 const assets = new Set([
   "index.html", "styles.css", "field-ui.css", "app.js", "app-config.js",
   "administrator-access.js", "project-directory.js", "sheet-data.js", "field-ui.js",

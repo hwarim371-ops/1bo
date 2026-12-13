@@ -204,6 +204,7 @@ function doPost(e) {
       const fields = work ? WORK_FIELDS : MATERIAL_FIELDS;
       const sheet = ss.getSheetByName(work ? "업무현황" : "자재현황");
       const removing = input.type.startsWith("delete");
+      if (records.some(row => row?.project && row.project !== project.name)) throw new Error("다른 현장의 기록을 함께 저장할 수 없습니다.");
       const current = readRecords_(sheet, fields, project.name);
       checkRecordWrite_(work ? "workEntries" : "materialOrders", input.records, input.expectedRecordVersions, current, removing);
       const byId = new Map(current.map((r) => [String(r.id), r]));
@@ -235,15 +236,31 @@ function ensureSheet_(ss, name, headers) {
   return sheet;
 }
 function readRecords_(sheet, fields, project) {
-  if (!sheet || sheet.getLastRow() < 2) return [];
-  return sheet.getRange(2, 1, sheet.getLastRow() - 1, fields.length).getValues().map((row, i) => {
+  // A later write replaces the entire body. Filtering out an unexpected row here would erase it.
+  const lastRow = sheet?.getLastRow();
+  const label = fields === WORK_FIELDS ? "업무현황" : "자재현황";
+  if (!lastRow) throw new Error(label + " 시트 또는 첫 행이 없습니다. 원본 시트를 확인해주세요.");
+  const [header, ...rows] = sheet.getRange(1, 1, lastRow, fields.length).getValues();
+  const headers = fields === WORK_FIELDS ? WORK_HEADERS : MATERIAL_HEADERS;
+  const compact = value => String(value).replace(/\s/g, "");
+  if (headers.some((name, index) => compact(header[index]) !== compact(name)))
+    throw new Error(label + " 시트 첫 행의 열 이름과 순서를 확인해주세요.");
+  const ids = new Set();
+  const records = [];
+  rows.forEach((row, i) => {
+    if (row.every(value => value === "" || value == null)) return;
     const record = { sourceRow: i + 2, status: "synced" };
     fields.forEach((field, j) => {
       const value = row[j];
       record[field] = field === "contractFlag" ? value === "Y" : value instanceof Date ? Utilities.formatDate(value, "Asia/Seoul", field === "date" ? "yyyy-MM-dd" : "yyyy-MM-dd'T'HH:mm:ssXXX") : value;
     });
-    return record;
-  }).filter((r) => r.id && r.project === project);
+    const id = String(record.id ?? "").trim();
+    if (!id || ids.has(id) || record.project !== project)
+      throw new Error(label + " 시트 " + record.sourceRow + "행의 현장명과 기록 ID를 확인해주세요. ID는 비어 있거나 중복될 수 없습니다.");
+    ids.add(id);
+    records.push(record);
+  });
+  return records;
 }
 function replaceBody_(sheet, rows, width) {
   if (!sheet) throw new Error("시트 구조를 확인해주세요.");

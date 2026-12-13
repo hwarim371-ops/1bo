@@ -342,3 +342,37 @@ test("contract metadata keeps a blank original cost distinct from zero through s
   assert.equal(b.post({type: "workEntries", records: restored}).ok, true);
   assert.deepEqual(b.get().workEntries.map(row => row.cost), ["", 0]);
 });
+
+test("a damaged managed sheet cannot silently lose existing rows on the next save or summary", () => {
+  const cases = [
+    'tab.rows.push([...tab.rows[1]])',
+    'tab.rows[1][0]=""',
+    'tab.rows[1][WORK_FIELDS.indexOf("project")]="다른 현장"',
+    'tab.rows[0].splice(0,1)'
+  ];
+  for (const damage of cases) {
+    const b = backend(); b.create();
+    assert.equal(b.post({type:"workEntries",records:[{id:"saved",cost:100}]}).ok,true);
+    b.run('const tab=SpreadsheetApp.openById(readProject_("새 현장").spreadsheetId).getSheetByName("업무현황");' + damage);
+    const before = b.run("JSON.stringify(tab.rows)");
+    assert.equal(b.get().ok,false);
+    assert.equal(b.post({type:"workEntries",records:[{id:"new",cost:2}],expectedRecordVersions:[["new",null]]}).ok,false);
+    assert.equal(b.post({type:"summarySnapshot",records:[]}).ok,false);
+    assert.equal(b.run("JSON.stringify(tab.rows)"),before);
+  }
+});
+
+test("empty managed sheets keep their headers and blank lines do not hide valid records", () => {
+  const b = backend(); b.create();
+  assert.equal(b.get().materialOrders.length,0);
+  assert.equal(b.post({type:"materialOrders",records:[{id:"ok",orderAmount:30}]}).ok,true);
+  b.run('const tab=SpreadsheetApp.openById(readProject_("새 현장").spreadsheetId).getSheetByName("자재현황"); tab.rows.splice(1,0,[])');
+  const [saved]=b.get().materialOrders;
+  assert.equal(saved.id,"ok");
+  assert.equal(saved.sourceRow,3);
+  assert.equal(b.post({type:"materialOrders",records:[{id:"other",project:"다른 현장",orderAmount:40}]}).ok,false);
+  assert.equal(b.get().materialOrders.length,1);
+  b.run("tab.rows.length=0");
+  assert.equal(b.get().ok,false);
+  assert.throws(()=>b.run('readRecords_(null,MATERIAL_FIELDS,"P")'),/시트/);
+});
